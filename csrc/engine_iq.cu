@@ -556,6 +556,7 @@ struct Qwen4IQEngine {
     std::vector<int64_t>                  persist_ngram4_toks;
     int kv_swap_slots = 4; // host-RAM whole-context snapshots (0 = off)
     size_t kv_swap_budget_bytes = 8ULL << 30; // host-RAM cap for pool snapshots (OOM guard)
+    std::string kv_swap_disk_dir;
     ContextPool context_pool;
     float* d_gdn_state[30]{};             // [32, 128, 128]
     float* d_gdn_conv_state[30]{};        // [3, 8192]
@@ -1757,9 +1758,14 @@ struct Qwen4IQEngine {
         prefix_cache.init(prefix_cache_slots, has_dflash);
         context_pool.max_entries = (prefix_cache.enabled && kv_swap_slots > 0) ? kv_swap_slots : 0;
         context_pool.budget_bytes = kv_swap_budget_bytes;
+        context_pool.disk_dir = kv_swap_disk_dir;
+        context_pool.max_disk_entries = 10;
         if (context_pool.enabled()) {
-            printf("[kv-swap] ContextPool: %d host-RAM context snapshot(s), budget %.1f GiB\n",
-                   context_pool.max_entries, (double)kv_swap_budget_bytes / (1024.0 * 1024.0 * 1024.0));
+            if (!context_pool.disk_dir.empty()) context_pool.clear_disk_dir();
+            printf("[kv-swap] ContextPool: %d host-RAM context snapshot(s), budget %.1f GiB%s%s\n",
+                   context_pool.max_entries, (double)kv_swap_budget_bytes / (1024.0 * 1024.0 * 1024.0),
+                   context_pool.disk_dir.empty() ? "" : ", disk_dir=",
+                   context_pool.disk_dir.empty() ? "" : context_pool.disk_dir.c_str());
         } else if (kv_swap_slots > 0 && !prefix_cache.enabled) {
             printf("[kv-swap] disabled (needs --prefix-cache-slots >= 1 for aligned checkpoints)\n");
         }
@@ -3389,6 +3395,12 @@ struct Qwen4IQEngine {
     // Restore a pooled context into VRAM + recurrent state. Returns resume pos.
     int swap_in_context(int entry_idx) {
         ContextPool::Entry& e = context_pool.entries[entry_idx];
+        if (e.on_disk) {
+            while (context_pool.ram_count() >= context_pool.max_entries) {
+                if (!context_pool.spill_lru_to_disk(entry_idx)) break;
+            }
+            if (!context_pool.load_from_disk(e)) return 0;
+        }
         const int pos = e.resume_pos;
         const size_t data_bytes = (size_t)pos * 2 * kv_swap_data_token_bytes();
         const size_t scale_bytes = (size_t)pos * 2 * kv_swap_scale_token_bytes();
@@ -3418,6 +3430,8 @@ struct Qwen4IQEngine {
         df_ctx_len = pos;
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        context_pool.enforce_budget();
         context_pool.swap_ins++;
         context_pool.swap_saved_tokens += (uint64_t)pos;
         return pos;
@@ -3476,17 +3490,24 @@ struct Qwen4IQEngine {
                     adapt_dma_pending = false;
                 }
                 start_pos = swap_in_context(pool_idx);
-                prefix_cache.invalidate_after(start_pos);
-                pf_last_reused = (uint64_t)start_pos;
-                if (has_dflash) {
-                    const int64_t anchor_tok = ids[start_pos - 1];  // last restored token
-                    CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &anchor_tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-                    if (d_tree_spec) k_set_linear_tree_spec_iq<<<1, 32, 0, stream>>>(d_tree_spec);
-                    if (d_suf_hint) CUDA_CHECK(cudaMemsetAsync(d_suf_hint, 0, sizeof(SuffixHintIQ), stream));
+                if (start_pos > 0) {
+                    // swap_in_context replaces VRAM KV with a different session:
+                    // invalidate ALL checkpoints so shorter slots from the outgoing
+                    // session can never stay valid on top of the incoming KV.
+                    prefix_cache.invalidate_all();
+                    pf_last_reused = (uint64_t)start_pos;
+                    if (has_dflash) {
+                        const int64_t anchor_tok = ids[start_pos - 1];  // last restored token
+                        CUDA_CHECK(cudaMemcpyAsync(d_df_anchor, &anchor_tok, sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+                        if (d_tree_spec) k_set_linear_tree_spec_iq<<<1, 32, 0, stream>>>(d_tree_spec);
+                        if (d_suf_hint) CUDA_CHECK(cudaMemsetAsync(d_suf_hint, 0, sizeof(SuffixHintIQ), stream));
+                    }
+                    // Mirror restored d_ple_prev on CPU for --ple-io direct mode
+                    h_ple_prev_cpu[0] = (start_pos >= 2) ? ids[start_pos - 2] : PLE_EOS_ID;
+                    h_ple_prev_cpu[1] = (start_pos >= 1) ? ids[start_pos - 1] : PLE_EOS_ID;
+                } else {
+                    reset_state();
                 }
-                // Mirror restored d_ple_prev on CPU for --ple-io direct mode
-                h_ple_prev_cpu[0] = (start_pos >= 2) ? ids[start_pos - 2] : PLE_EOS_ID;
-                h_ple_prev_cpu[1] = (start_pos >= 1) ? ids[start_pos - 1] : PLE_EOS_ID;
             } else {
                 reset_state();
             }
@@ -4250,6 +4271,7 @@ int main(int argc, char** argv) {
     int pf_chunk_cli = 0;
     int kv_swap_slots = 4;
     size_t kv_swap_budget_bytes = 8ULL << 30;
+    std::string kv_swap_disk_dir;
     float cvec_scale = 1.0f, df_conf = -1.0f;
     bool use_tree = true;
     float tree_temp = 1.25f, tree_temp_sample = 1.60f, tree_decay = 0.95f, tree_stop_p = -1.0f;
@@ -4324,8 +4346,8 @@ int main(int argc, char** argv) {
             const auto end = value.data() + value.size();
             long long n = 0;
             const auto parsed = std::from_chars(value.data(), end, n);
-            if (parsed.ec != std::errc{} || parsed.ptr != end || (n != 4096 && n != 8192)) {
-                fprintf(stderr, "ERROR: --pf-chunk expects 4096 or 8192\n");
+            if (parsed.ec != std::errc{} || parsed.ptr != end || (n != 1024 && n != 2048 && n != 4096 && n != 8192)) {
+                fprintf(stderr, "ERROR: --pf-chunk expects 1024, 2048, 4096, or 8192\n");
                 return 1;
             }
             pf_chunk_cli = (int)n;
@@ -4333,6 +4355,8 @@ int main(int argc, char** argv) {
         else if (a == "--kv-swap-slots") kv_swap_slots = std::stoi(next());
         else if (a == "--no-kv-swap") kv_swap_slots = 0;
         else if (a == "--kv-swap-mb") kv_swap_budget_bytes = (size_t)std::stoull(next()) << 20;
+        else if (a == "--kv-swap-disk-dir") kv_swap_disk_dir = next();
+        else if (a == "--no-kv-swap-disk") kv_swap_disk_dir.clear();
         else if (a == "--allow-sampling")  allow_sampling = true;
         else if (a == "--temp")               { sample_cfg.temp = std::stof(next()); if (sample_cfg.temp > 0.0f) allow_sampling = true; }
         else if (a == "--top-p")              sample_cfg.top_p = std::stof(next());
@@ -4384,6 +4408,7 @@ int main(int argc, char** argv) {
     eng.pf_chunk_override = pf_chunk_cli;
     eng.kv_swap_slots = kv_swap_slots;
     eng.kv_swap_budget_bytes = kv_swap_budget_bytes;
+    eng.kv_swap_disk_dir = kv_swap_disk_dir;
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;

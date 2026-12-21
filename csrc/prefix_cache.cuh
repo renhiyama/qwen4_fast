@@ -11,6 +11,13 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
 
 // Fallback so this header also builds standalone; engine.cu / engine_iq.cu define
 // CUDA_CHECK before including it and the real macro wins there.
@@ -435,6 +442,8 @@ struct ContextPool {
         size_t blob_bytes = 0;
         std::vector<uint8_t> kv;       // QSA KV/scales/idx-groups snapshot, engine layout
         std::vector<uint8_t> blob;     // recurrent checkpoint copy (slot layout)
+        bool on_disk = false;          // true if kv/blob are spilled to disk
+        std::string disk_path;         // immutable backing file path (if saved to disk)
     };
 
     std::vector<Entry> entries;
@@ -444,8 +453,44 @@ struct ContextPool {
     uint64_t swap_ins = 0;
     uint64_t swap_saved_tokens = 0;
     size_t budget_bytes = 0;  // 0 = unbounded; otherwise evict LRU snapshots over this total
+    std::string disk_dir;     // directory for disk-spilled snapshots (empty = disabled)
+    int max_disk_entries = 10;
 
     bool enabled() const { return max_entries > 0; }
+    int ram_count() const {
+        int c = 0;
+        for (const auto& e : entries) if (!e.on_disk && e.resume_pos > 0) c++;
+        return c;
+    }
+    int disk_count() const {
+        int c = 0;
+        for (const auto& e : entries) if (e.on_disk && e.resume_pos > 0) c++;
+        return c;
+    }
+
+    ~ContextPool() {
+        for (auto& e : entries) {
+            if (!e.disk_path.empty()) remove(e.disk_path.c_str());
+        }
+    }
+
+    void clear_disk_dir() {
+#if !defined(_WIN32)
+        if (disk_dir.empty()) return;
+        mkdir(disk_dir.c_str(), 0755);
+        DIR* d = opendir(disk_dir.c_str());
+        if (!d) return;
+        struct dirent* ent;
+        while ((ent = readdir(d)) != nullptr) {
+            std::string name(ent->d_name);
+            if (name.size() > 8 && name.compare(0, 4, "ctx_") == 0 &&
+                name.compare(name.size() - 4, 4, ".bin") == 0) {
+                remove((disk_dir + "/" + name).c_str());
+            }
+        }
+        closedir(d);
+#endif
+    }
 
     size_t total_snapshot_bytes() const {
         size_t t = 0;
@@ -454,20 +499,174 @@ struct ContextPool {
         return t;
     }
 
-    // Evict least-recently-used snapshots until the pool fits the byte budget.
-    // Entries are cold (only read on swap-in), so the OS can spill the excess to
-    // swap; this just prevents unbounded host-RAM growth (OOM guard).
-    void enforce_budget() {
+    static void clear_entry(Entry& e) {
+        if (!e.disk_path.empty()) remove(e.disk_path.c_str());
+        e = Entry{};
+    }
+
+    bool save_to_disk(Entry& e) {
+#if defined(_WIN32)
+        (void)e;
+        return false;
+#else
+        if (disk_dir.empty() || e.resume_pos <= 0) return false;
+        if (!e.disk_path.empty() && access(e.disk_path.c_str(), F_OK) == 0) {
+            e.on_disk = true;
+            std::vector<uint8_t>().swap(e.kv);
+            std::vector<uint8_t>().swap(e.blob);
+            return true;
+        }
+        mkdir(disk_dir.c_str(), 0755);
+        char path[512];
+        snprintf(path, sizeof(path), "%s/ctx_%08x_%016llx.bin",
+                 disk_dir.c_str(), (unsigned)getpid(), (unsigned long long)e.stamp);
+        FILE* f = fopen(path, "wb");
+        if (!f) return false;
+        uint32_t magic = 0x43545850; // "CTXP"
+        uint32_t version = 1;
+        uint8_t hdf = e.has_df ? 1 : 0;
+        uint8_t pad[3] = {0, 0, 0};
+        size_t blob_bytes = e.blob.size();
+        size_t kv_size = e.kv.size();
+        size_t token_count = e.tokens.size();
+        bool ok = true;
+        ok = ok && fwrite(&magic, 4, 1, f) == 1;
+        ok = ok && fwrite(&version, 4, 1, f) == 1;
+        ok = ok && fwrite(&e.resume_pos, 4, 1, f) == 1;
+        ok = ok && fwrite(&e.live_len, 4, 1, f) == 1;
+        ok = ok && fwrite(&hdf, 1, 1, f) == 1;
+        ok = ok && fwrite(pad, 3, 1, f) == 1;
+        ok = ok && fwrite(&blob_bytes, 8, 1, f) == 1;
+        ok = ok && fwrite(&kv_size, 8, 1, f) == 1;
+        ok = ok && fwrite(&token_count, 8, 1, f) == 1;
+        if (ok && token_count > 0)
+            ok = fwrite(e.tokens.data(), sizeof(int64_t), token_count, f) == token_count;
+        if (ok && kv_size > 0)
+            ok = fwrite(e.kv.data(), 1, kv_size, f) == kv_size;
+        if (ok && blob_bytes > 0)
+            ok = fwrite(e.blob.data(), 1, blob_bytes, f) == blob_bytes;
+        if (ok) ok = (fflush(f) == 0);
+#if !defined(_WIN32)
+        if (ok) {
+            int fd = fileno(f);
+            if (fd >= 0) {
+                (void)fdatasync(fd);
+                (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            }
+        }
+#endif
+        if (fclose(f) != 0) ok = false;
+        if (!ok) {
+            remove(path);
+            return false;
+        }
+        e.disk_path = path;
+        e.blob_bytes = blob_bytes;
+        e.on_disk = true;
+        std::vector<uint8_t>().swap(e.kv);
+        std::vector<uint8_t>().swap(e.blob);
+        return true;
+#endif
+    }
+
+    bool load_from_disk(Entry& e) {
+        if (!e.on_disk || e.disk_path.empty()) return false;
+        FILE* f = fopen(e.disk_path.c_str(), "rb");
+        if (!f) {
+            clear_entry(e);
+            return false;
+        }
+        uint32_t magic = 0, version = 0;
+        int resume_pos = 0, live_len = 0;
+        uint8_t hdf = 0, pad[3] = {0, 0, 0};
+        size_t blob_bytes = 0, kv_size = 0, token_count = 0;
+        bool ok = true;
+        ok = ok && fread(&magic, 4, 1, f) == 1 && magic == 0x43545850;
+        ok = ok && fread(&version, 4, 1, f) == 1 && version == 1;
+        ok = ok && fread(&resume_pos, 4, 1, f) == 1 && resume_pos > 0;
+        ok = ok && fread(&live_len, 4, 1, f) == 1;
+        ok = ok && fread(&hdf, 1, 1, f) == 1;
+        ok = ok && fread(pad, 3, 1, f) == 1;
+        ok = ok && fread(&blob_bytes, 8, 1, f) == 1;
+        ok = ok && fread(&kv_size, 8, 1, f) == 1;
+        ok = ok && fread(&token_count, 8, 1, f) == 1;
+        if (!ok || token_count < (size_t)resume_pos) {
+            fclose(f);
+            clear_entry(e);
+            return false;
+        }
+        e.resume_pos = resume_pos;
+        e.live_len = live_len;
+        e.has_df = (hdf != 0);
+        e.blob_bytes = blob_bytes;
+        e.tokens.resize(token_count);
+        e.kv.resize(kv_size);
+        e.blob.resize(blob_bytes);
+        if (ok && token_count > 0)
+            ok = fread(e.tokens.data(), sizeof(int64_t), token_count, f) == token_count;
+        if (ok && kv_size > 0)
+            ok = fread(e.kv.data(), 1, kv_size, f) == kv_size;
+        if (ok && blob_bytes > 0)
+            ok = fread(e.blob.data(), 1, blob_bytes, f) == blob_bytes;
+#if !defined(_WIN32)
+        {
+            int fd = fileno(f);
+            if (fd >= 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+#endif
+        fclose(f);
+        if (!ok) {
+            clear_entry(e);
+            return false;
+        }
+        e.on_disk = false;
+        return true;
+    }
+
+    bool spill_lru_to_disk(int exclude_idx = -1) {
+        if (disk_dir.empty()) return false;
+        int victim = -1;
+        uint64_t min_stamp = UINT64_MAX;
+        for (int i = 0; i < (int)entries.size(); ++i) {
+            if (i == exclude_idx) continue;
+            if (entries[i].resume_pos <= 0 || entries[i].on_disk) continue;
+            if (entries[i].stamp < min_stamp) { min_stamp = entries[i].stamp; victim = i; }
+        }
+        if (victim < 0) return false;
+        if (!save_to_disk(entries[victim])) return false;
+        cleanup_disk();
+        return true;
+    }
+
+    void cleanup_disk() {
+        int count = disk_count();
+        while (count > max_disk_entries) {
+            int oldest = -1;
+            uint64_t min_stamp = UINT64_MAX;
+            for (int i = 0; i < (int)entries.size(); ++i) {
+                if (!entries[i].on_disk || entries[i].resume_pos <= 0) continue;
+                if (entries[i].stamp < min_stamp) { min_stamp = entries[i].stamp; oldest = i; }
+            }
+            if (oldest < 0) break;
+            clear_entry(entries[oldest]);
+            count--;
+        }
+    }
+
+    void enforce_budget(int keep_idx = -1) {
         if (budget_bytes == 0) return;
         while (total_snapshot_bytes() > budget_bytes) {
+            if (!disk_dir.empty() && spill_lru_to_disk(keep_idx)) continue;
+            if (keep_idx >= 0 && !disk_dir.empty() && spill_lru_to_disk(-1)) continue;
             int victim = -1;
             uint64_t min_stamp = UINT64_MAX;
             for (int i = 0; i < (int)entries.size(); ++i) {
-                if (entries[i].resume_pos <= 0) continue;  // already empty
+                if (i == keep_idx || entries[i].resume_pos <= 0) continue;
                 if (entries[i].stamp < min_stamp) { min_stamp = entries[i].stamp; victim = i; }
             }
+            if (victim < 0 && keep_idx >= 0 && entries[keep_idx].resume_pos > 0) victim = keep_idx;
             if (victim < 0) break;
-            entries[victim] = Entry{};
+            clear_entry(entries[victim]);
         }
     }
 
@@ -478,9 +677,6 @@ struct ContextPool {
         return l;
     }
 
-    // Best resumable entry for ids: deepest resume_pos that is a true prefix
-    // of ids (lcp >= resume_pos) and leaves >= 1 token to feed. Touches the
-    // winner's stamp so a following swap-out does not evict it.
     int find_best(const std::vector<int64_t>& ids) {
         int best_idx = -1;
         int best_resume = 0;
@@ -500,31 +696,58 @@ struct ContextPool {
         return best_idx;
     }
 
-    // Entry to fill for `toks`: replaces an identical-token entry if present,
-    // else a fresh slot, else the LRU entry. Returned entry is cleared.
+    int find_empty_slot() const {
+        for (int i = 0; i < (int)entries.size(); ++i) {
+            if (entries[i].resume_pos <= 0 && !entries[i].on_disk) return i;
+        }
+        return -1;
+    }
+
     Entry& obtain(const std::vector<int64_t>& toks) {
         for (auto& e : entries) {
-            if (e.tokens == toks) {
-                e = Entry{};
+            if (e.resume_pos > 0 && e.tokens == toks) {
+                clear_entry(e);
                 e.stamp = ++clock_tick;
                 return e;
             }
         }
-        if ((int)entries.size() < max_entries) {
-            entries.emplace_back();
-        } else {
-            int victim = 0;
-            uint64_t min_stamp = entries[0].stamp;
-            for (int i = 1; i < (int)entries.size(); ++i) {
-                if (entries[i].stamp < min_stamp) { min_stamp = entries[i].stamp; victim = i; }
-            }
-            entries[victim] = Entry{};
-            entries[victim].stamp = ++clock_tick;
-            return entries[victim];
+        while (ram_count() >= max_entries) {
+            if (!spill_lru_to_disk()) break;
         }
-        Entry& e = entries.back();
-        e.stamp = ++clock_tick;
-        return e;
+        if (ram_count() < max_entries) {
+            int empty = find_empty_slot();
+            if (empty >= 0) {
+                clear_entry(entries[empty]);
+                entries[empty].stamp = ++clock_tick;
+                return entries[empty];
+            }
+            int cap = max_entries + (disk_dir.empty() ? 0 : max_disk_entries);
+            if ((int)entries.size() < cap) {
+                entries.emplace_back();
+                Entry& e = entries.back();
+                e.stamp = ++clock_tick;
+                return e;
+            }
+            int oldest = -1;
+            uint64_t min_stamp = UINT64_MAX;
+            for (int i = 0; i < (int)entries.size(); ++i) {
+                if (!entries[i].on_disk || entries[i].resume_pos <= 0) continue;
+                if (entries[i].stamp < min_stamp) { min_stamp = entries[i].stamp; oldest = i; }
+            }
+            if (oldest >= 0) {
+                clear_entry(entries[oldest]);
+                entries[oldest].stamp = ++clock_tick;
+                return entries[oldest];
+            }
+        }
+        int victim = 0;
+        uint64_t ms = entries[0].stamp;
+        for (int i = 1; i < (int)entries.size(); ++i) {
+            if (entries[i].stamp < ms) { ms = entries[i].stamp; victim = i; }
+        }
+        clear_entry(entries[victim]);
+        entries[victim].stamp = ++clock_tick;
+        return entries[victim];
     }
 };
 

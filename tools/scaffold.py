@@ -881,6 +881,12 @@ def start_or_reuse_daemon(
         serve_cmd.extend(["--kv-swap-mb", str(_prof["kv_swap_mb"])])
     if _prof.get("prefix_cache_slots") is not None:
         serve_cmd.extend(["--prefix-cache-slots", str(_prof["prefix_cache_slots"])])
+    if _prof.get("kv_swap_disk_dir"):
+        serve_cmd.extend(["--kv-swap-disk-dir", str(_prof["kv_swap_disk_dir"])])
+    if _prof.get("pf_chunk") is not None:
+        serve_cmd.extend(["--pf-chunk", str(_prof["pf_chunk"])])
+    if _prof.get("vram_reserve_mb") is not None:
+        serve_cmd.extend(["--vram-reserve-mb", str(_prof["vram_reserve_mb"])])
     if api_key:
         serve_cmd.extend(["--api-key", api_key])
 
@@ -891,6 +897,10 @@ def start_or_reuse_daemon(
         "stderr": subprocess.STDOUT,
         "stdin": subprocess.DEVNULL,
     }
+    if _prof.get("cpu_threads") is not None:
+        env = os.environ.copy()
+        env["QWEN4_CPU_THREADS"] = str(_prof["cpu_threads"])
+        popen_kw["env"] = env
     if os.name == "nt":
         popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "DETACHED_PROCESS", 0)
     else:

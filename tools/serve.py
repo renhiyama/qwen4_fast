@@ -362,6 +362,9 @@ def build_default_engine_cmd(
     iq_model: Optional[Any] = None,
     kv_swap_slots: Optional[int] = None,
     kv_swap_mb: Optional[int] = None,
+    kv_swap_disk_dir: Optional[str] = None,
+    pf_chunk: Optional[int] = None,
+    vram_reserve_mb: Optional[int] = None,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
     iq_model_path: Optional[Path] = validate_iq_model(iq_model, track) if iq_model is not None else None
@@ -474,6 +477,12 @@ def build_default_engine_cmd(
         cmd.extend(["--kv-swap-slots", str(kv_swap_slots)])
     if kv_swap_mb is not None:
         cmd.extend(["--kv-swap-mb", str(kv_swap_mb)])
+    if kv_swap_disk_dir:
+        cmd.extend(["--kv-swap-disk-dir", str(kv_swap_disk_dir)])
+    if pf_chunk is not None:
+        cmd.extend(["--pf-chunk", str(pf_chunk)])
+    if vram_reserve_mb is not None:
+        cmd.extend(["--vram-reserve-mb", str(vram_reserve_mb)])
     prof = expert_profile
     if not prof and 0 < vram_mb < (22000 if is_ud_iq4 else 15000):
         cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
@@ -877,6 +886,16 @@ class EngineWorker:
             bufsize=1,
             env=env,
         )
+        if sys.platform.startswith("linux") and self.proc.pid:
+            try:
+                Path(f"/proc/{self.proc.pid}/oom_score_adj").write_text("1000\n")
+            except OSError:
+                pass
+            try:
+                if hasattr(os, "sched_setscheduler") and hasattr(os, "SCHED_OTHER"):
+                    os.sched_setscheduler(self.proc.pid, os.SCHED_OTHER, os.sched_param(0))
+            except OSError:
+                pass
         assert self.proc.stdout is not None
         self.cancel_supported = False
         self.delta_prompt_supported = False
@@ -3696,6 +3715,9 @@ def main() -> None:
     ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4"], default=None, help="KV cache precision")
     ap.add_argument("--kv-swap-slots", type=int, default=None, help="Host-RAM whole-context KV snapshots for multi-context resume (iq engine; default: engine default, 0=off)")
     ap.add_argument("--kv-swap-mb", type=int, default=None, help="Host-RAM budget (MiB) for context snapshots; LRU-evicts beyond it (OOM guard; default: engine 8192)")
+    ap.add_argument("--kv-swap-disk-dir", type=str, default=None, help="Directory for disk-spilled context snapshots (empty=off)")
+    ap.add_argument("--pf-chunk", type=int, default=None, help="Prefill chunk size (1024|2048|4096|8192; smaller frees VRAM for hot experts)")
+    ap.add_argument("--vram-reserve-mb", type=int, default=None, help="VRAM reserve in MiB left free after loading experts (default: engine 384)")
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
     ap.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default="high", help="Default Qwen4 reasoning effort")
@@ -3795,6 +3817,9 @@ def main() -> None:
             iq_model=args.iq_model,
             kv_swap_slots=args.kv_swap_slots,
             kv_swap_mb=args.kv_swap_mb,
+            kv_swap_disk_dir=args.kv_swap_disk_dir,
+            pf_chunk=args.pf_chunk,
+            vram_reserve_mb=args.vram_reserve_mb,
         )
 
     eff_max_seq = 65536

@@ -43,6 +43,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import contextlib
+from collections import deque
 import zlib
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -365,6 +367,8 @@ def build_default_engine_cmd(
     kv_swap_disk_dir: Optional[str] = None,
     pf_chunk: Optional[int] = None,
     vram_reserve_mb: Optional[int] = None,
+    ple_io: Optional[str] = None,
+    ple_direct_cache: Optional[int] = None,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
     iq_model_path: Optional[Path] = validate_iq_model(iq_model, track) if iq_model is not None else None
@@ -483,6 +487,10 @@ def build_default_engine_cmd(
         cmd.extend(["--pf-chunk", str(pf_chunk)])
     if vram_reserve_mb is not None:
         cmd.extend(["--vram-reserve-mb", str(vram_reserve_mb)])
+    if ple_io is not None:
+        cmd.extend(["--ple-io", str(ple_io)])
+    if ple_direct_cache is not None:
+        cmd.extend(["--ple-direct-cache", str(ple_direct_cache)])
     prof = expert_profile
     if not prof and 0 < vram_mb < (22000 if is_ud_iq4 else 15000):
         cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
@@ -843,6 +851,181 @@ def _close_generator(gen: Any) -> None:
         close()
 
 
+def _chat_prefix_key(prompt_ids: List[int]) -> Optional[Tuple[int, int]]:
+    """Lightweight fingerprint over the leading prompt tokens to identify same-chat turns."""
+    n = min(len(prompt_ids), 256)
+    if n < 32:
+        return None
+    arr = array.array("q", prompt_ids[:n])
+    return (n, zlib.crc32(arr) & 0xFFFFFFFF)
+
+
+class _FIFOTurnLock:
+    """Strict FIFO re-entrant turn lock with optional bounded same-chat sticky window."""
+
+    def __init__(self, sticky_s: float = 0.0) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._waiters: deque[List[Any]] = deque()  # [ticket, chat_key]
+        self._owner: Optional[int] = None
+        self._depth = 0
+        self._owner_key: Any = None
+        self._owner_followup = False
+        self._sticky_s = max(0.0, float(sticky_s))
+        self._last_chat_key: Any = None
+        self._sticky_until = 0.0
+        self._other_wait_start: Optional[float] = None
+
+    def set_followup(self, expect_followup: bool) -> None:
+        with self._cond:
+            if self._owner == threading.get_ident():
+                self._owner_followup = bool(expect_followup)
+
+    @contextlib.contextmanager
+    def turn(self, chat_key: Any = None) -> Iterable["_FIFOTurnLock"]:
+        tid = threading.get_ident()
+        wait_t0: Optional[float] = None
+        logged_wait = False
+        logged_sticky = False
+        with self._cond:
+            if self._owner == tid:
+                self._depth += 1
+                reentrant = True
+            else:
+                reentrant = False
+                entry: List[Any] = [object(), chat_key]
+                self._waiters.append(entry)
+                try:
+                    while True:
+                        now = time.monotonic()
+                        is_other = (
+                            self._sticky_s > 0.0
+                            and chat_key is not None
+                            and self._last_chat_key is not None
+                            and chat_key != self._last_chat_key
+                        )
+                        is_same_sticky = (
+                            self._sticky_s > 0.0
+                            and chat_key is not None
+                            and self._last_chat_key == chat_key
+                            and now < self._sticky_until
+                            and (self._other_wait_start is None or now < self._other_wait_start + self._sticky_s)
+                        )
+                        if self._owner is None:
+                            # Fast lane: returning same chat during its bounded post-tool_calls window
+                            if is_same_sticky:
+                                self._waiters.remove(entry)
+                                self._owner = tid
+                                self._depth = 1
+                                self._owner_key = chat_key
+                                self._owner_followup = False
+                                break
+                            # Front of FIFO queue
+                            if self._waiters[0] is entry:
+                                if not is_other or now >= self._sticky_until:
+                                    self._waiters.popleft()
+                                    if is_other:
+                                        self._other_wait_start = None
+                                    self._owner = tid
+                                    self._depth = 1
+                                    self._owner_key = chat_key
+                                    self._owner_followup = False
+                                    break
+                                # Active chat just ended with tool_calls; hold briefly (capped at sticky_s total)
+                                if self._other_wait_start is None:
+                                    self._other_wait_start = now
+                                deadline = min(self._sticky_until, self._other_wait_start + self._sticky_s)
+                                rem = deadline - now
+                                if rem <= 0.0:
+                                    self._sticky_until = 0.0
+                                    continue
+                                if not logged_sticky:
+                                    wait_t0 = wait_t0 or now
+                                    sys.stderr.write(
+                                        f"[queue] sticky hold for active chat (up to {rem:.1f}s)\n"
+                                    )
+                                    sys.stderr.flush()
+                                    logged_sticky = True
+                                self._cond.wait(timeout=rem)
+                                continue
+                            # Not front of queue and not sticky-eligible while unlocked
+                            self._cond.wait(timeout=0.5)
+                            continue
+                        # Engine currently owned
+                        if is_other and self._other_wait_start is None:
+                            self._other_wait_start = now
+                        if not logged_wait:
+                            wait_t0 = now
+                            ahead = len(self._waiters) - 1 if self._waiters[0] is entry else len(self._waiters)
+                            sys.stderr.write(
+                                f"[queue] waiting for engine turn (ahead={max(1, ahead)})\n"
+                            )
+                            sys.stderr.flush()
+                            logged_wait = True
+                        self._cond.wait()
+                except BaseException:
+                    try:
+                        self._waiters.remove(entry)
+                    except ValueError:
+                        pass
+                    self._cond.notify_all()
+                    raise
+        if wait_t0 is not None and not reentrant:
+            dt = time.monotonic() - wait_t0
+            sys.stderr.write(f"[queue] acquired engine turn after {dt:.2f}s\n")
+            sys.stderr.flush()
+        try:
+            yield self
+        finally:
+            with self._cond:
+                if self._owner == tid:
+                    self._depth -= 1
+                    if self._depth <= 0:
+                        now = time.monotonic()
+                        prev_key = self._owner_key
+                        followup = self._owner_followup
+                        has_other_waiter = any(
+                            w[1] is not None and prev_key is not None and w[1] != prev_key
+                            for w in self._waiters
+                        )
+                        if prev_key is not None:
+                            self._last_chat_key = prev_key
+                            if followup and self._sticky_s > 0.0:
+                                if has_other_waiter and self._other_wait_start is not None:
+                                    cap = self._other_wait_start + self._sticky_s
+                                    self._sticky_until = min(now + self._sticky_s, cap) if now < cap else 0.0
+                                else:
+                                    self._sticky_until = now + self._sticky_s
+                                    if not has_other_waiter:
+                                        self._other_wait_start = None
+                            else:
+                                self._sticky_until = 0.0
+                                if not has_other_waiter:
+                                    self._other_wait_start = None
+                        self._owner = None
+                        self._owner_key = None
+                        self._owner_followup = False
+                        self._depth = 0
+                        self._cond.notify_all()
+
+    def __enter__(self) -> "_FIFOTurnLock":
+        cm = self.turn(None)
+        if not hasattr(self, "_stack"):
+            self._tls = threading.local()
+            self._stack = True
+        st = getattr(self._tls, "stack", None)
+        if st is None:
+            st = []
+            self._tls.stack = st
+        st.append(cm)
+        return cm.__enter__()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        st = getattr(self._tls, "stack", None)
+        if st:
+            cm = st.pop()
+            cm.__exit__(exc_type, exc, tb)
+
+
 class EngineWorker:
     """Thread-safe manager around the persistent `--serve-stdin` CUDA engine process."""
 
@@ -851,7 +1034,8 @@ class EngineWorker:
         self.default_mode = default_mode
         self.sampling_enabled = sampling_enabled
         self.proc: Optional[subprocess.Popen[str]] = None
-        self.lock = threading.Lock()
+        self.lock = _FIFOTurnLock(sticky_s=_env_float("QWEN4_STICKY_SWAP_S", 25.0))
+        self.tc_start_id: Optional[int] = None
         # Set from the engine's `CAPS ...` handshake (see start()). Older binaries
         # do not print it, and sending SIGUSR1 to those would kill the engine process.
         self.cancel_supported = False
@@ -1025,7 +1209,9 @@ class EngineWorker:
         stops_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
         eff_seed = int(seed) if seed is not None else (int.from_bytes(os.urandom(8), "little") & ((1 << 63) - 1))
 
-        with self.lock:
+        chat_key = _chat_prefix_key(prompt_ids)
+        saw_tc = False
+        with self.lock.turn(chat_key):
             if self.proc is None or self.proc.poll() is not None:
                 self.start()
             assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
@@ -1107,6 +1293,9 @@ class EngineWorker:
                         continue
                     if s.startswith("T "):
                         ids = [int(x) for x in s[2:].split(",") if x]
+                        if not saw_tc and self.tc_start_id is not None and self.tc_start_id in ids:
+                            saw_tc = True
+                            self.lock.set_followup(True)
                         yield ("tokens", ids)
                     elif s.startswith("DONE "):
                         finished = True
@@ -1440,6 +1629,8 @@ class ServerContext:
         self.id_tc_start = tok_id("<tool_call>", TOK_TOOL_CALL_START)
         self.id_tc_end = tok_id("</tool_call>", TOK_TOOL_CALL_END)
         self.stop_ids = sorted({self.id_im_end, self.id_eos})
+        if hasattr(worker, "tc_start_id"):
+            worker.tc_start_id = self.id_tc_start
 
         # Thinking budget: 0 = off. The chat template renders an assistant turn as
         # `<think>` + reasoning + `</think>` + content with nothing in between, so a forced close is the
@@ -1690,63 +1881,70 @@ class ServerContext:
         close_len = 0
         temp = temperature
         extra_pen = pen_kw or {}
-        while True:
-            n_new = 0
-            loop_hit = False
-            stats: Dict[str, Any] = {}
-            gen = self.worker.stream_tokens(
-                prompt_ids + written if written else prompt_ids, max_new, self.stop_ids,
-                mode=mode, temperature=temp, top_p=top_p, top_k=top_k, seed=seed,
-                **extra_pen,
-            )
-            try:
-                for ev_type, payload in gen:
-                    if ev_type == "done":
-                        stats = payload
-                        break
-                    # A speculative burst must not carry the reply past max_new: drop what would
-                    keep = payload[:max_new - n_new]
-                    if not keep:
-                        continue
-                    for tid in keep:
-                        if tid in self.stop_ids:
-                            stopped = True
-                        elif in_tool:
-                            in_tool = tid != self.id_tc_end
-                        elif tid == self.id_think_start:
-                            in_think = True
-                        elif tid == self.id_think_end:
-                            in_think = False
-                        elif tid == self.id_tc_start:
-                            in_tool = True
-                        elif in_think and loop_guard and not close_len:
-                            think_toks.append(tid)
-                    n_new += len(keep)
-                    written.extend(keep)
-                    yield ("tokens", keep)
-                    if loop_guard and in_think and not close_len and not stopped:
-                        if detect_thinking_loop(think_toks) > 0:
-                            loop_hit = True
+        turn_lock = getattr(self.worker, "lock", None)
+        turn_cm = (
+            turn_lock.turn(_chat_prefix_key(prompt_ids))
+            if (turn_lock is not None and hasattr(turn_lock, "turn"))
+            else (turn_lock if turn_lock is not None else contextlib.nullcontext())
+        )
+        with turn_cm:
+            while True:
+                n_new = 0
+                loop_hit = False
+                stats: Dict[str, Any] = {}
+                gen = self.worker.stream_tokens(
+                    prompt_ids + written if written else prompt_ids, max_new, self.stop_ids,
+                    mode=mode, temperature=temp, top_p=top_p, top_k=top_k, seed=seed,
+                    **extra_pen,
+                )
+                try:
+                    for ev_type, payload in gen:
+                        if ev_type == "done":
+                            stats = payload
                             break
-            finally:
-                gen.close()  # Releases the engine lock (and drains a cancelled generation) before the next one
-            phases.append((n_new, stats))
-            left = room - len(written)
-            if stopped or left <= 0 or (not loop_hit and (budget <= 0 or n_new < max_new)):
-                break
-            if in_think and not close_len and left > 1:
-                # Budget reached or thinking loop detected mid-thought, with room for a close + answer.
-                # Leave the note out when it would not leave the answer a token.
-                note_ids = self.think_loop_note_ids if loop_hit else self.think_close_note_ids
-                close_ids = (note_ids if left > len(note_ids) + 1 else []) + [self.id_think_end]
-                close_len = len(close_ids)
-                written.extend(close_ids)
-                yield ("tokens", close_ids)
-                in_think = False
-                temp = answer_temp
-            elif loop_hit:
-                break
-            max_new = max(1, room - len(written))
+                        # A speculative burst must not carry the reply past max_new: drop what would
+                        keep = payload[:max_new - n_new]
+                        if not keep:
+                            continue
+                        for tid in keep:
+                            if tid in self.stop_ids:
+                                stopped = True
+                            elif in_tool:
+                                in_tool = tid != self.id_tc_end
+                            elif tid == self.id_think_start:
+                                in_think = True
+                            elif tid == self.id_think_end:
+                                in_think = False
+                            elif tid == self.id_tc_start:
+                                in_tool = True
+                            elif in_think and loop_guard and not close_len:
+                                think_toks.append(tid)
+                        n_new += len(keep)
+                        written.extend(keep)
+                        yield ("tokens", keep)
+                        if loop_guard and in_think and not close_len and not stopped:
+                            if detect_thinking_loop(think_toks) > 0:
+                                loop_hit = True
+                                break
+                finally:
+                    gen.close()  # Drains any cancelled generation before a follow-up phase or lock release
+                phases.append((n_new, stats))
+                left = room - len(written)
+                if stopped or left <= 0 or (not loop_hit and (budget <= 0 or n_new < max_new)):
+                    break
+                if in_think and not close_len and left > 1:
+                    # Budget reached or thinking loop detected mid-thought, with room for a close + answer.
+                    # Leave the note out when it would not leave the answer a token.
+                    note_ids = self.think_loop_note_ids if loop_hit else self.think_close_note_ids
+                    close_ids = (note_ids if left > len(note_ids) + 1 else []) + [self.id_think_end]
+                    close_len = len(close_ids)
+                    written.extend(close_ids)
+                    yield ("tokens", close_ids)
+                    in_think = False
+                    temp = answer_temp
+                elif loop_hit:
+                    break
+                max_new = max(1, room - len(written))
         if len(phases) == 1:
             yield ("done", phases[0][1])
             return
@@ -3718,6 +3916,8 @@ def main() -> None:
     ap.add_argument("--kv-swap-disk-dir", type=str, default=None, help="Directory for disk-spilled context snapshots (empty=off)")
     ap.add_argument("--pf-chunk", type=int, default=None, help="Prefill chunk size (1024|2048|4096|8192; smaller frees VRAM for hot experts)")
     ap.add_argument("--vram-reserve-mb", type=int, default=None, help="VRAM reserve in MiB left free after loading experts (default: engine 384)")
+    ap.add_argument("--ple-io", choices=["ram", "direct"], default=None, help="PLE n-gram table I/O mode: ram (default, 10.7 GiB pinned) or direct (O_DIRECT NVMe, saves 10.7 GiB RAM)")
+    ap.add_argument("--ple-direct-cache", type=int, default=None, help="Exact-row cache size for --ple-io direct (0..524288; engine default 262144)")
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
     ap.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default="high", help="Default Qwen4 reasoning effort")
@@ -3820,6 +4020,8 @@ def main() -> None:
             kv_swap_disk_dir=args.kv_swap_disk_dir,
             pf_chunk=args.pf_chunk,
             vram_reserve_mb=args.vram_reserve_mb,
+            ple_io=args.ple_io,
+            ple_direct_cache=args.ple_direct_cache,
         )
 
     eff_max_seq = 65536

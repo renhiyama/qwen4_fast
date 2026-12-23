@@ -887,6 +887,10 @@ def start_or_reuse_daemon(
         serve_cmd.extend(["--pf-chunk", str(_prof["pf_chunk"])])
     if _prof.get("vram_reserve_mb") is not None:
         serve_cmd.extend(["--vram-reserve-mb", str(_prof["vram_reserve_mb"])])
+    if _prof.get("ple_io"):
+        serve_cmd.extend(["--ple-io", str(_prof["ple_io"])])
+    if _prof.get("ple_direct_cache") is not None:
+        serve_cmd.extend(["--ple-direct-cache", str(_prof["ple_direct_cache"])])
     if api_key:
         serve_cmd.extend(["--api-key", api_key])
 

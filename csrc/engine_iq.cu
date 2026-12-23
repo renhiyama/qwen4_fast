@@ -1760,12 +1760,22 @@ struct Qwen4IQEngine {
         context_pool.budget_bytes = kv_swap_budget_bytes;
         context_pool.disk_dir = kv_swap_disk_dir;
         context_pool.max_disk_entries = 10;
+        context_pool.max_disk_bytes = 16ULL << 30;
+        context_pool.persist_disk = true;
         if (context_pool.enabled()) {
-            if (!context_pool.disk_dir.empty()) context_pool.clear_disk_dir();
-            printf("[kv-swap] ContextPool: %d host-RAM context snapshot(s), budget %.1f GiB%s%s\n",
+            const size_t blob_bytes = prefix_cache.slots.empty() ? 0 : prefix_cache.slots[0].blob_bytes;
+            context_pool.compat_hash = ContextPool::compute_compat_hash(
+                model_path, kv_mode, max_seq, NUM_QSA_LAYERS, pf_chunk, has_dflash, blob_bytes);
+            if (!context_pool.disk_dir.empty()) {
+                context_pool.load_disk_index(max_seq, blob_bytes, [this](int pos) {
+                    return kv_swap_layer_bytes(pos) * NUM_QSA_LAYERS;
+                });
+            }
+            printf("[kv-swap] ContextPool: %d host-RAM context snapshot(s), budget %.1f GiB%s%s (persist=on, restored=%d)\n",
                    context_pool.max_entries, (double)kv_swap_budget_bytes / (1024.0 * 1024.0 * 1024.0),
                    context_pool.disk_dir.empty() ? "" : ", disk_dir=",
-                   context_pool.disk_dir.empty() ? "" : context_pool.disk_dir.c_str());
+                   context_pool.disk_dir.empty() ? "" : context_pool.disk_dir.c_str(),
+                   context_pool.disk_count());
         } else if (kv_swap_slots > 0 && !prefix_cache.enabled) {
             printf("[kv-swap] disabled (needs --prefix-cache-slots >= 1 for aligned checkpoints)\n");
         }
@@ -3345,26 +3355,435 @@ struct Qwen4IQEngine {
              + groups * 128ULL * sizeof(int8_t) + groups * sizeof(float);
     }
 
+    bool stream_d2h_to_file(FILE* f, const void* d_src, size_t nbytes, std::vector<uint8_t>& buf) {
+        const uint8_t* src = static_cast<const uint8_t*>(d_src);
+        size_t off = 0;
+        while (off < nbytes) {
+            size_t chunk = std::min(buf.size(), nbytes - off);
+            CUDA_CHECK(cudaMemcpyAsync(buf.data(), src + off, chunk, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (fwrite(buf.data(), 1, chunk, f) != chunk) return false;
+            off += chunk;
+        }
+        return true;
+    }
+
+    bool stream_file_to_h2d(FILE* f, void* d_dst, size_t nbytes, std::vector<uint8_t>& buf) {
+        uint8_t* dst = static_cast<uint8_t*>(d_dst);
+        size_t off = 0;
+        while (off < nbytes) {
+            size_t chunk = std::min(buf.size(), nbytes - off);
+            if (fread(buf.data(), 1, chunk, f) != chunk) return false;
+            CUDA_CHECK(cudaMemcpyAsync(dst + off, buf.data(), chunk, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            off += chunk;
+        }
+        return true;
+    }
+
+    bool stream_d2h_segment(FILE* f, int start_pos, int end_pos, std::vector<uint8_t>& buf) {
+        const int n_tok = end_pos - start_pos;
+        const size_t data_row = 2ULL * kv_swap_data_token_bytes();
+        const size_t scale_row = 2ULL * kv_swap_scale_token_bytes();
+        const size_t data_off = (size_t)start_pos * data_row;
+        const size_t data_len = (size_t)n_tok * data_row;
+        const size_t scale_off = (size_t)start_pos * scale_row;
+        const size_t scale_len = (size_t)n_tok * scale_row;
+        const size_t grp_off = (size_t)(start_pos / 4);
+        const size_t grp_len = (size_t)(n_tok / 4);
+        bool ok = ContextPool::write_seg_header(f, (uint32_t)start_pos, (uint32_t)n_tok);
+        for (int q = 0; q < NUM_QSA_LAYERS && ok; ++q) {
+            ok = ok && stream_d2h_to_file(f, static_cast<const uint8_t*>(d_k_cache[q]) + data_off, data_len, buf);
+            ok = ok && stream_d2h_to_file(f, static_cast<const uint8_t*>(d_v_cache[q]) + data_off, data_len, buf);
+            if (scale_len > 0) {
+                ok = ok && stream_d2h_to_file(f, reinterpret_cast<const uint8_t*>(d_k_scales[q]) + scale_off, scale_len, buf);
+                ok = ok && stream_d2h_to_file(f, reinterpret_cast<const uint8_t*>(d_v_scales[q]) + scale_off, scale_len, buf);
+            }
+            ok = ok && stream_d2h_to_file(f, reinterpret_cast<const uint8_t*>(d_idx_k_grp[q]) + grp_off * 128ULL, grp_len * 128ULL, buf);
+            ok = ok && stream_d2h_to_file(f, reinterpret_cast<const uint8_t*>(d_idx_k_sc[q]) + grp_off * sizeof(float), grp_len * sizeof(float), buf);
+        }
+        return ok;
+    }
+
+    bool stream_file_segment_to_h2d(FILE* f, int start_pos, int end_pos, std::vector<uint8_t>& buf) {
+        const int n_tok = end_pos - start_pos;
+        const size_t data_row = 2ULL * kv_swap_data_token_bytes();
+        const size_t scale_row = 2ULL * kv_swap_scale_token_bytes();
+        const size_t data_off = (size_t)start_pos * data_row;
+        const size_t data_len = (size_t)n_tok * data_row;
+        const size_t scale_off = (size_t)start_pos * scale_row;
+        const size_t scale_len = (size_t)n_tok * scale_row;
+        const size_t grp_off = (size_t)(start_pos / 4);
+        const size_t grp_len = (size_t)(n_tok / 4);
+        bool ok = true;
+        for (int q = 0; q < NUM_QSA_LAYERS && ok; ++q) {
+            ok = ok && stream_file_to_h2d(f, static_cast<uint8_t*>(d_k_cache[q]) + data_off, data_len, buf);
+            ok = ok && stream_file_to_h2d(f, static_cast<uint8_t*>(d_v_cache[q]) + data_off, data_len, buf);
+            if (scale_len > 0) {
+                ok = ok && stream_file_to_h2d(f, reinterpret_cast<uint8_t*>(d_k_scales[q]) + scale_off, scale_len, buf);
+                ok = ok && stream_file_to_h2d(f, reinterpret_cast<uint8_t*>(d_v_scales[q]) + scale_off, scale_len, buf);
+            }
+            ok = ok && stream_file_to_h2d(f, reinterpret_cast<uint8_t*>(d_idx_k_grp[q]) + grp_off * 128ULL, grp_len * 128ULL, buf);
+            ok = ok && stream_file_to_h2d(f, reinterpret_cast<uint8_t*>(d_idx_k_sc[q]) + grp_off * sizeof(float), grp_len * sizeof(float), buf);
+        }
+        return ok;
+    }
+
+    // Stream GPU KV to a CTXP v3 append-only chat directory:
+    //   - If appending to an existing disk chat (`append_idx >= 0`), ONLY writes
+    //     segment [prev_pos..pos) + atomic meta.bin (20x less SSD write on 444K!).
+    //   - Otherwise creates a new ctxdir_<pid>_<stamp> with segment [0..pos).
+    bool swap_out_to_disk_streaming(const HybridPrefixCache::Slot& slot, int append_idx = -1) {
+#if defined(_WIN32)
+        (void)slot; (void)append_idx;
+        return false;
+#else
+        const auto t0 = std::chrono::steady_clock::now();
+        auto layer_fn = [this](int p) { return kv_swap_layer_bytes(p); };
+        if (context_pool.ram_count() > 0) {
+            context_pool.spill_all_ram_to_disk(NUM_QSA_LAYERS, layer_fn);
+        }
+
+        const int pos = slot.pos;
+        const size_t blob_bytes = slot.blob_bytes;
+        const size_t token_count = slot.prefix_ids.size();
+
+        bool is_append = false;
+        int start_pos = 0;
+        size_t old_chunks_bytes = 0;
+        std::string dir;
+        if (append_idx >= 0 && append_idx < (int)context_pool.entries.size()) {
+            const ContextPool::Entry& prev = context_pool.entries[append_idx];
+            struct stat cst{};
+            if (prev.on_disk && !prev.disk_path.empty() &&
+                prev.resume_pos > 0 && prev.resume_pos < pos &&
+                ((prev.resume_pos & 63) == 0) &&
+                stat(ContextPool::chunks_file(prev.disk_path).c_str(), &cst) == 0 &&
+                (size_t)cst.st_size >= prev.chunks_bytes &&
+                ContextPool::lcp_len(prev.tokens, slot.prefix_ids) >= (size_t)prev.resume_pos) {
+                is_append = true;
+                start_pos = prev.resume_pos;
+                old_chunks_bytes = prev.chunks_bytes;
+                dir = prev.disk_path;
+                if ((size_t)cst.st_size > old_chunks_bytes) {
+                    (void)truncate(ContextPool::chunks_file(dir).c_str(), (off_t)old_chunks_bytes);
+                }
+            }
+        }
+
+        const size_t seg_kv_bytes = kv_swap_layer_bytes(pos - start_pos) * NUM_QSA_LAYERS;
+        const size_t seg_total_bytes = ContextPool::SEG_HEADER_BYTES + seg_kv_bytes;
+        const size_t new_chunks_bytes = old_chunks_bytes + seg_total_bytes;
+
+        mkdir(context_pool.disk_dir.c_str(), 0755);
+        uint64_t stamp = ++context_pool.clock_tick;
+        if (!is_append) {
+            dir = context_pool.make_unique_ctx_dir(stamp);
+            if (mkdir(dir.c_str(), 0755) != 0) {
+                fprintf(stderr, "[kv-swap] ERROR mkdir %s failed\n", dir.c_str());
+                fflush(stderr);
+                return false;
+            }
+        }
+
+        std::string cp = ContextPool::chunks_file(dir);
+        FILE* cf = fopen(cp.c_str(), is_append ? "r+b" : "wb");
+        if (!cf) {
+            fprintf(stderr, "[kv-swap] ERROR open %s failed\n", cp.c_str());
+            fflush(stderr);
+            if (!is_append) ContextPool::remove_ctx_dir(dir);
+            return false;
+        }
+        bool ok = true;
+        if (is_append) ok = (fseeko(cf, (off_t)old_chunks_bytes, SEEK_SET) == 0);
+        if (ok && seg_kv_bytes > 0) {
+            const size_t stage_cap = std::min<size_t>(64ULL << 20, seg_kv_bytes);
+            std::vector<uint8_t> stage_buf(stage_cap);
+            ok = stream_d2h_segment(cf, start_pos, pos, stage_buf);
+            std::vector<uint8_t>().swap(stage_buf);
+        }
+        if (ok) ok = (fflush(cf) == 0);
+        if (ok) {
+            int fd = fileno(cf);
+            if (fd >= 0) {
+                (void)fdatasync(fd);
+                (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            }
+        }
+        if (fclose(cf) != 0) ok = false;
+
+        if (ok) {
+            ok = ContextPool::write_meta_atomic(dir, context_pool.compat_hash, pos, pos, slot.has_df,
+                                                slot.prefix_ids, slot.h_blob, blob_bytes,
+                                                new_chunks_bytes, stamp);
+        }
+        if (!ok) {
+            if (is_append) {
+                (void)truncate(cp.c_str(), (off_t)old_chunks_bytes);
+            } else {
+                ContextPool::remove_ctx_dir(dir);
+            }
+            fprintf(stderr, "[kv-swap] ERROR disk-%s failed pos=%d start=%d\n",
+                    is_append ? "append" : "new", pos, start_pos);
+            fflush(stderr);
+            ContextPool::trim_heap();
+            return false;
+        }
+
+        ContextPool::Entry& e = is_append
+            ? context_pool.entries[append_idx]
+            : context_pool.obtain(slot.prefix_ids, NUM_QSA_LAYERS, layer_fn, /*for_disk=*/true);
+        e.tokens = slot.prefix_ids;
+        e.resume_pos = pos;
+        e.live_len = pos;
+        e.has_df = slot.has_df;
+        e.blob_bytes = blob_bytes;
+        e.stamp = stamp;
+        e.disk_path = dir;
+        e.chunks_bytes = new_chunks_bytes;
+        e.disk_bytes = new_chunks_bytes + ContextPool::DISK_META_HEADER_BYTES +
+                       token_count * sizeof(int64_t) + blob_bytes;
+        e.on_disk = true;
+        std::vector<uint8_t>().swap(e.kv);
+        std::vector<uint8_t>().swap(e.blob);
+        context_pool.cleanup_disk();
+        ContextPool::trim_heap();
+        context_pool.swap_outs++;
+        context_pool.swap_saved_tokens += (uint64_t)pos;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const size_t avail = ContextPool::avail_ram_bytes();
+        const size_t wrote_bytes = seg_total_bytes + ContextPool::DISK_META_HEADER_BYTES +
+                                   token_count * sizeof(int64_t) + blob_bytes;
+        if (is_append) {
+            fprintf(stderr, "[kv-swap] out pos=%d mode=disk-append(prev=%d,+%dtok) wrote=%.1fMiB total=%.1fMiB time=%.0fms avail=%.0fMiB ram=%d disk=%d\n",
+                    pos, start_pos, pos - start_pos,
+                    (double)wrote_bytes / (1024.0 * 1024.0),
+                    (double)e.disk_bytes / (1024.0 * 1024.0), ms,
+                    avail == SIZE_MAX ? -1.0 : (double)avail / (1024.0 * 1024.0),
+                    context_pool.ram_count(), context_pool.disk_count());
+        } else {
+            fprintf(stderr, "[kv-swap] out pos=%d mode=disk-new wrote=%.1fMiB total=%.1fMiB time=%.0fms avail=%.0fMiB ram=%d disk=%d\n",
+                    pos,
+                    (double)wrote_bytes / (1024.0 * 1024.0),
+                    (double)e.disk_bytes / (1024.0 * 1024.0), ms,
+                    avail == SIZE_MAX ? -1.0 : (double)avail / (1024.0 * 1024.0),
+                    context_pool.ram_count(), context_pool.disk_count());
+        }
+        fflush(stderr);
+        return true;
+#endif
+    }
+
+    // Stream a CTXP v3 chunked chat directory straight into GPU VRAM (<= 73 MiB peak RAM).
+    int swap_in_from_disk_streaming(int entry_idx) {
+#if defined(_WIN32)
+        (void)entry_idx;
+        return 0;
+#else
+        auto layer_fn = [this](int p) { return kv_swap_layer_bytes(p); };
+        if (context_pool.ram_count() > 0) context_pool.spill_all_ram_to_disk(NUM_QSA_LAYERS, layer_fn, entry_idx);
+        ContextPool::Entry& e = context_pool.entries[entry_idx];
+        if (!e.on_disk || e.disk_path.empty()) return 0;
+        const auto t0 = std::chrono::steady_clock::now();
+
+        std::string mp = ContextPool::meta_file(e.disk_path);
+        std::string cp = ContextPool::chunks_file(e.disk_path);
+        FILE* mf = fopen(mp.c_str(), "rb");
+        FILE* cf = fopen(cp.c_str(), "rb");
+        if (!mf || !cf) {
+            if (mf) fclose(mf);
+            if (cf) fclose(cf);
+            fprintf(stderr, "[kv-swap] ERROR open %s for restore failed\n", e.disk_path.c_str());
+            fflush(stderr);
+            ContextPool::clear_entry(e);
+            return 0;
+        }
+        uint64_t hdr_compat = 0, hdr_stamp = 0;
+        int resume_pos = 0, live_len = 0;
+        bool has_df = false;
+        size_t blob_bytes = 0, chunks_bytes = 0, token_count = 0;
+        if (!ContextPool::read_meta_header(mf, hdr_compat, resume_pos, live_len, has_df,
+                                           blob_bytes, chunks_bytes, token_count, hdr_stamp) ||
+            hdr_compat != context_pool.compat_hash ||
+            resume_pos != e.resume_pos ||
+            chunks_bytes != e.chunks_bytes) {
+            fprintf(stderr, "[kv-swap] ERROR bad meta header in %s (pos=%d/%d cb=%zu/%zu)\n",
+                    e.disk_path.c_str(), resume_pos, e.resume_pos, chunks_bytes, e.chunks_bytes);
+            fflush(stderr);
+            fclose(mf); fclose(cf);
+            ContextPool::clear_entry(e);
+            return 0;
+        }
+
+        bool ok = true;
+        {
+            const size_t stage_cap = std::min<size_t>(64ULL << 20, std::max<size_t>(1024ULL << 10, kv_swap_layer_bytes(resume_pos) * NUM_QSA_LAYERS));
+            std::vector<uint8_t> stage_buf(stage_cap);
+            int expected_pos = 0;
+            while (ok && expected_pos < resume_pos) {
+                uint32_t sp = 0, nt = 0;
+                if (!ContextPool::read_seg_header(cf, sp, nt) ||
+                    (int)sp != expected_pos ||
+                    (int)(sp + nt) > resume_pos) {
+                    ok = false;
+                    break;
+                }
+                ok = stream_file_segment_to_h2d(cf, (int)sp, (int)(sp + nt), stage_buf);
+                expected_pos += (int)nt;
+            }
+            if (ok && expected_pos != resume_pos) ok = false;
+            std::vector<uint8_t>().swap(stage_buf);
+        }
+        int cfd = fileno(cf);
+        if (cfd >= 0) (void)posix_fadvise(cfd, 0, 0, POSIX_FADV_DONTNEED);
+        fclose(cf);
+
+        if (ok && token_count > 0) {
+            ok = (fseeko(mf, (off_t)(token_count * sizeof(int64_t)), SEEK_CUR) == 0);
+        }
+        if (ok && blob_bytes > 0) {
+            std::vector<uint8_t> blob_buf(blob_bytes);
+            ok = (fread(blob_buf.data(), 1, blob_bytes, mf) == blob_bytes);
+            if (ok) {
+                prefix_cache.restore_from_blob(
+                    blob_buf.data(), has_df, d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
+                    d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+                cur_pos = resume_pos;
+                df_ctx_len = resume_pos;
+                CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            std::vector<uint8_t>().swap(blob_buf);
+        }
+        int mfd = fileno(mf);
+        if (mfd >= 0) (void)posix_fadvise(mfd, 0, 0, POSIX_FADV_DONTNEED);
+        fclose(mf);
+        ContextPool::trim_heap();
+        if (!ok) {
+            fprintf(stderr, "[kv-swap] ERROR streaming restore failed pos=%d dir=%s\n",
+                    resume_pos, e.disk_path.c_str());
+            fflush(stderr);
+            ContextPool::clear_entry(e);
+            return 0;
+        }
+        context_pool.swap_ins++;
+        context_pool.swap_saved_tokens += (uint64_t)resume_pos;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const size_t avail = ContextPool::avail_ram_bytes();
+        fprintf(stderr, "[kv-swap] in  pos=%d mode=disk-stream size=%.1fMiB time=%.0fms avail=%.0fMiB ram=%d disk=%d\n",
+                resume_pos, (double)e.disk_bytes / (1024.0 * 1024.0), ms,
+                avail == SIZE_MAX ? -1.0 : (double)avail / (1024.0 * 1024.0),
+                context_pool.ram_count(), context_pool.disk_count());
+        fflush(stderr);
+        return resume_pos;
+#endif
+    }
+
     // Snapshot the live context into the pool (called before its VRAM state is
     // overwritten). No aligned checkpoint => cannot resume later; skipped.
-    void swap_out_current_context() {
+    void swap_out_current_context(bool force_disk = false) {
         if (!context_pool.enabled() || !prefix_cache.enabled) return;
-        // #22 invariant: every valid slot prefix is a prefix of the tokens
-        // resident in KV, and a miss/reset invalidates all slots -- so the
-        // deepest valid slot's prefix_ids are exactly the outgoing
-        // context prefix a later swap-in needs (no live-token tracking).
+        auto layer_fn = [this](int p) { return kv_swap_layer_bytes(p); };
         int sidx = prefix_cache.find_deepest_valid_slot();
         if (sidx < 0) return;
         const auto& slot = prefix_cache.slots[sidx];
         const int pos = slot.pos;
-        ContextPool::Entry& e = context_pool.obtain(slot.prefix_ids);
+        if (pos <= 0 || (pos & 63) != 0) return;
+        const size_t kv_bytes = kv_swap_layer_bytes(pos) * NUM_QSA_LAYERS;
+        const size_t total_bytes = kv_bytes + slot.blob_bytes + slot.prefix_ids.size() * sizeof(int64_t);
+
+        constexpr int kMinSwapGrowthTokens = 8192;
+        int prev_idx = context_pool.find_longest_prefix(slot.prefix_ids);
+        int append_idx = -1;
+        uint64_t supersede_stamp = 0;
+        int supersede_pos = 0;
+        if (prev_idx >= 0) {
+            ContextPool::Entry& ex = context_pool.entries[prev_idx];
+            const size_t ex_kv = kv_swap_layer_bytes(ex.resume_pos) * NUM_QSA_LAYERS;
+            bool valid_ram = (!ex.on_disk && ex.kv.size() == ex_kv && !ex.blob.empty());
+#if !defined(_WIN32)
+            struct stat cst{};
+            bool valid_disk = (ex.on_disk && !ex.disk_path.empty() &&
+                               stat(ContextPool::chunks_file(ex.disk_path).c_str(), &cst) == 0 &&
+                               (size_t)cst.st_size >= ex.chunks_bytes);
+#else
+            bool valid_disk = false;
+#endif
+            if (valid_ram || valid_disk) {
+                const int growth = pos - ex.resume_pos;
+                if (growth == 0) {
+                    ex.stamp = ++context_pool.clock_tick;
+                    fprintf(stderr, "[kv-swap] out pos=%d mode=skip-dup(%s) size=%.1fMiB ram=%d disk=%d\n",
+                            pos, valid_disk ? "disk" : "ram",
+                            (double)(kv_bytes + slot.blob_bytes) / (1024.0 * 1024.0),
+                            context_pool.ram_count(), context_pool.disk_count());
+                    fflush(stderr);
+                    return;
+                }
+                if (growth > 0 && growth < kMinSwapGrowthTokens) {
+                    ex.stamp = ++context_pool.clock_tick;
+                    fprintf(stderr, "[kv-swap] out pos=%d mode=skip-small(%s,prev=%d,+%dtok) ram=%d disk=%d\n",
+                            pos, valid_disk ? "disk" : "ram", ex.resume_pos, growth,
+                            context_pool.ram_count(), context_pool.disk_count());
+                    fflush(stderr);
+                    return;
+                }
+                if (growth >= kMinSwapGrowthTokens) {
+                    if (valid_disk) append_idx = prev_idx;
+                    else { supersede_stamp = ex.stamp; supersede_pos = ex.resume_pos; }
+                }
+            }
+        }
+
+        auto drop_superseded = [&]() {
+            if (supersede_pos <= 0 || supersede_stamp == 0) return;
+            for (auto& ent : context_pool.entries) {
+                if (ent.resume_pos == supersede_pos && ent.stamp == supersede_stamp) {
+                    ContextPool::clear_entry(ent);
+                    break;
+                }
+            }
+        };
+
+        const size_t avail = ContextPool::avail_ram_bytes();
+        constexpr size_t kMinHeadroom = 1280ULL << 20;
+        // Prefer disk whenever an existing disk chat can be appended cheaply, or
+        // when forced / tight RAM / over RAM budget.
+        const bool prefer_disk = !context_pool.disk_dir.empty() &&
+            (force_disk ||
+             append_idx >= 0 ||
+             total_bytes > context_pool.budget_bytes ||
+             avail == SIZE_MAX ||
+             avail < total_bytes + kMinHeadroom);
+#if !defined(_WIN32)
+        if (prefer_disk) {
+            if (append_idx < 0 && supersede_pos > 0 && context_pool.ram_count() > 0) {
+                // Convert matching RAM entry to v3 disk dir first so we append instead of rewriting!
+                context_pool.spill_all_ram_to_disk(NUM_QSA_LAYERS, layer_fn);
+                int refreshed = context_pool.find_longest_prefix(slot.prefix_ids);
+                if (refreshed >= 0 && context_pool.entries[refreshed].on_disk &&
+                    context_pool.entries[refreshed].resume_pos < pos) {
+                    append_idx = refreshed;
+                    supersede_pos = 0; supersede_stamp = 0;
+                }
+            }
+            if (swap_out_to_disk_streaming(slot, append_idx)) drop_superseded();
+            return;
+        }
+#else
+        (void)prefer_disk;
+#endif
+
+        const auto t0 = std::chrono::steady_clock::now();
+        ContextPool::Entry& e = context_pool.obtain(slot.prefix_ids, NUM_QSA_LAYERS, layer_fn);
         e.tokens = slot.prefix_ids;
         e.resume_pos = pos;
         e.live_len = pos;
         e.has_df = slot.has_df;
         e.blob_bytes = slot.blob_bytes;
         e.blob.assign(slot.h_blob, slot.h_blob + slot.blob_bytes);
-        e.kv.assign(kv_swap_layer_bytes(pos) * NUM_QSA_LAYERS, 0);
+        e.kv.assign(kv_bytes, 0);
         const size_t data_bytes = (size_t)pos * 2 * kv_swap_data_token_bytes();
         const size_t scale_bytes = (size_t)pos * 2 * kv_swap_scale_token_bytes();
         const size_t groups = (size_t)((pos + 3) / 4);
@@ -3389,18 +3808,25 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         context_pool.swap_outs++;
         context_pool.swap_saved_tokens += (uint64_t)pos;
-        context_pool.enforce_budget();
+        drop_superseded();
+        context_pool.enforce_budget(NUM_QSA_LAYERS, layer_fn);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const size_t avail_after = ContextPool::avail_ram_bytes();
+        fprintf(stderr, "[kv-swap] out pos=%d mode=ram size=%.1fMiB time=%.0fms avail=%.0fMiB ram=%d disk=%d\n",
+                pos, (double)(kv_bytes + slot.blob_bytes) / (1024.0 * 1024.0), ms,
+                avail_after == SIZE_MAX ? -1.0 : (double)avail_after / (1024.0 * 1024.0),
+                context_pool.ram_count(), context_pool.disk_count());
+        fflush(stderr);
     }
 
     // Restore a pooled context into VRAM + recurrent state. Returns resume pos.
     int swap_in_context(int entry_idx) {
         ContextPool::Entry& e = context_pool.entries[entry_idx];
         if (e.on_disk) {
-            while (context_pool.ram_count() >= context_pool.max_entries) {
-                if (!context_pool.spill_lru_to_disk(entry_idx)) break;
-            }
-            if (!context_pool.load_from_disk(e)) return 0;
+            return swap_in_from_disk_streaming(entry_idx);
         }
+        auto layer_fn = [this](int p) { return kv_swap_layer_bytes(p); };
+        const auto t0 = std::chrono::steady_clock::now();
         const int pos = e.resume_pos;
         const size_t data_bytes = (size_t)pos * 2 * kv_swap_data_token_bytes();
         const size_t scale_bytes = (size_t)pos * 2 * kv_swap_scale_token_bytes();
@@ -3431,9 +3857,20 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        context_pool.enforce_budget();
+        const double restored_mb = (double)(e.kv.size() + e.blob.size()) / (1024.0 * 1024.0);
+        context_pool.enforce_budget(NUM_QSA_LAYERS, layer_fn);
+        if (!context_pool.disk_dir.empty() && ContextPool::avail_ram_bytes() < (1280ULL << 20)) {
+            context_pool.spill_all_ram_to_disk(NUM_QSA_LAYERS, layer_fn);
+        }
         context_pool.swap_ins++;
         context_pool.swap_saved_tokens += (uint64_t)pos;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const size_t avail = ContextPool::avail_ram_bytes();
+        fprintf(stderr, "[kv-swap] in  pos=%d mode=ram size=%.1fMiB time=%.0fms avail=%.0fMiB ram=%d disk=%d\n",
+                pos, restored_mb, ms,
+                avail == SIZE_MAX ? -1.0 : (double)avail / (1024.0 * 1024.0),
+                context_pool.ram_count(), context_pool.disk_count());
+        fflush(stderr);
         return pos;
     }
 
@@ -3481,7 +3918,8 @@ struct Qwen4IQEngine {
             // one prefix-matches this prompt.
             int pool_idx = context_pool.enabled() ? context_pool.find_best(ids) : -1;
             if (context_pool.enabled()) {
-                swap_out_current_context();
+                const bool incoming_on_disk = (pool_idx >= 0 && context_pool.entries[pool_idx].on_disk);
+                swap_out_current_context(incoming_on_disk);
                 pool_idx = context_pool.find_best(ids);
             }
             if (pool_idx >= 0) {

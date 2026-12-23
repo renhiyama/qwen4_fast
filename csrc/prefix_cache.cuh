@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 #if !defined(_WIN32)
@@ -17,6 +18,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <malloc.h>
 #endif
 
 // Fallback so this header also builds standalone; engine.cu / engine_iq.cu define
@@ -440,11 +444,19 @@ struct ContextPool {
         uint64_t stamp = 0;
         bool has_df = false;
         size_t blob_bytes = 0;
-        std::vector<uint8_t> kv;       // QSA KV/scales/idx-groups snapshot, engine layout
-        std::vector<uint8_t> blob;     // recurrent checkpoint copy (slot layout)
-        bool on_disk = false;          // true if kv/blob are spilled to disk
-        std::string disk_path;         // immutable backing file path (if saved to disk)
+        std::vector<uint8_t> kv;       // QSA KV/scales/idx-groups snapshot, engine layout (RAM mode)
+        std::vector<uint8_t> blob;     // recurrent checkpoint copy (slot layout, RAM mode)
+        bool on_disk = false;          // true if backed by disk_path directory
+        std::string disk_path;         // backing directory: ctxdir_<pid>_<stamp> (contains chunks.bin + meta.bin)
+        size_t chunks_bytes = 0;       // exact committed byte length of chunks.bin
+        size_t disk_bytes = 0;         // total committed on-disk bytes (chunks.bin + meta.bin)
     };
+
+    static constexpr uint32_t DISK_MAGIC = 0x43545850u;   // "CTXP"
+    static constexpr uint32_t DISK_VERSION = 3u;          // v3: append-only chunked segments + atomic meta.bin
+    static constexpr size_t DISK_META_HEADER_BYTES = 60ULL; // 4+4+8+4+4+1+3+8+8+8+8
+    static constexpr uint32_t SEG_MAGIC = 0x53454733u;    // "SEG3"
+    static constexpr size_t SEG_HEADER_BYTES = 16ULL;
 
     std::vector<Entry> entries;
     int max_entries = 0;
@@ -452,9 +464,12 @@ struct ContextPool {
     uint64_t swap_outs = 0;
     uint64_t swap_ins = 0;
     uint64_t swap_saved_tokens = 0;
-    size_t budget_bytes = 0;  // 0 = unbounded; otherwise evict LRU snapshots over this total
-    std::string disk_dir;     // directory for disk-spilled snapshots (empty = disabled)
+    size_t budget_bytes = 0;              // host-RAM cap for RAM snapshots
+    std::string disk_dir;                 // root dir for disk-backed chat dirs (empty = disabled)
     int max_disk_entries = 10;
+    size_t max_disk_bytes = 16ULL << 30;  // total on-disk cap (16 GiB)
+    uint64_t compat_hash = 0;             // model/config compatibility fingerprint
+    bool persist_disk = true;             // keep ctxdir_* across crash/restart
 
     bool enabled() const { return max_entries > 0; }
     int ram_count() const {
@@ -467,11 +482,236 @@ struct ContextPool {
         for (const auto& e : entries) if (e.on_disk && e.resume_pos > 0) c++;
         return c;
     }
+    size_t total_disk_bytes() const {
+        size_t t = 0;
+        for (const auto& e : entries) if (e.on_disk && e.resume_pos > 0) t += e.disk_bytes;
+        return t;
+    }
 
     ~ContextPool() {
-        for (auto& e : entries) {
-            if (!e.disk_path.empty()) remove(e.disk_path.c_str());
+        if (!persist_disk) {
+            for (auto& e : entries) {
+                if (!e.disk_path.empty()) remove_ctx_dir(e.disk_path);
+            }
         }
+    }
+
+    static void trim_heap() {
+#if defined(__linux__)
+        (void)malloc_trim(0);
+#endif
+    }
+
+    static uint64_t fnv1a_u64(uint64_t h, const void* data, size_t n) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= (uint64_t)p[i];
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
+    static uint64_t compute_compat_hash(
+        const std::string& model_path,
+        int kv_mode,
+        int max_seq,
+        int num_qsa,
+        int pf_chunk,
+        bool has_dflash,
+        size_t blob_bytes
+    ) {
+        uint64_t h = 14695981039346656037ULL;
+        const uint8_t ver = (uint8_t)DISK_VERSION;
+        const uint8_t hdf = has_dflash ? 1 : 0;
+        h = fnv1a_u64(h, &ver, sizeof(ver));
+        h = fnv1a_u64(h, &kv_mode, sizeof(kv_mode));
+        h = fnv1a_u64(h, &max_seq, sizeof(max_seq));
+        h = fnv1a_u64(h, &num_qsa, sizeof(num_qsa));
+        h = fnv1a_u64(h, &pf_chunk, sizeof(pf_chunk));
+        h = fnv1a_u64(h, &hdf, sizeof(hdf));
+        h = fnv1a_u64(h, &blob_bytes, sizeof(blob_bytes));
+        size_t slash = model_path.find_last_of("/\\");
+        const std::string base = (slash == std::string::npos) ? model_path : model_path.substr(slash + 1);
+        h = fnv1a_u64(h, base.data(), base.size());
+#if !defined(_WIN32)
+        struct stat st{};
+        if (stat(model_path.c_str(), &st) == 0) {
+            int64_t fsz = (int64_t)st.st_size;
+            int64_t fmt = (int64_t)st.st_mtime;
+            h = fnv1a_u64(h, &fsz, sizeof(fsz));
+            h = fnv1a_u64(h, &fmt, sizeof(fmt));
+        }
+#endif
+        return h;
+    }
+
+    static size_t avail_ram_bytes() {
+#if defined(__linux__)
+        FILE* f = fopen("/proc/meminfo", "r");
+        if (!f) return SIZE_MAX;
+        char line[256];
+        size_t avail = SIZE_MAX;
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long long kb = 0;
+            if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                avail = (size_t)kb * 1024ULL;
+                break;
+            }
+        }
+        fclose(f);
+        return avail;
+#else
+        return SIZE_MAX;
+#endif
+    }
+
+    static void remove_ctx_dir(const std::string& dir) {
+#if !defined(_WIN32)
+        if (dir.empty()) return;
+        remove((dir + "/chunks.bin").c_str());
+        remove((dir + "/chunks.bin.tmp").c_str());
+        remove((dir + "/meta.bin").c_str());
+        remove((dir + "/meta.bin.tmp").c_str());
+        rmdir(dir.c_str());
+#else
+        (void)dir;
+#endif
+    }
+
+    static std::string chunks_file(const std::string& dir) { return dir + "/chunks.bin"; }
+    static std::string meta_file(const std::string& dir)   { return dir + "/meta.bin"; }
+
+    static bool write_seg_header(FILE* f, uint32_t start_pos, uint32_t n_tok) {
+        uint32_t magic = SEG_MAGIC;
+        uint32_t rsv = 0;
+        return fwrite(&magic, 4, 1, f) == 1 &&
+               fwrite(&start_pos, 4, 1, f) == 1 &&
+               fwrite(&n_tok, 4, 1, f) == 1 &&
+               fwrite(&rsv, 4, 1, f) == 1;
+    }
+
+    static bool read_seg_header(FILE* f, uint32_t& start_pos, uint32_t& n_tok) {
+        uint32_t magic = 0, rsv = 0;
+        return fread(&magic, 4, 1, f) == 1 && magic == SEG_MAGIC &&
+               fread(&start_pos, 4, 1, f) == 1 &&
+               fread(&n_tok, 4, 1, f) == 1 &&
+               fread(&rsv, 4, 1, f) == 1 &&
+               n_tok > 0 && ((n_tok & 63u) == 0u) && ((start_pos & 63u) == 0u);
+    }
+
+    static bool write_meta_header(FILE* f, uint64_t compat_hash, int resume_pos, int live_len, bool has_df,
+                                  size_t blob_bytes, size_t chunks_bytes, size_t token_count, uint64_t stamp) {
+        uint32_t magic = DISK_MAGIC;
+        uint32_t version = DISK_VERSION;
+        uint8_t hdf = has_df ? 1 : 0;
+        uint8_t pad[3] = {0, 0, 0};
+        return fwrite(&magic, 4, 1, f) == 1 &&
+               fwrite(&version, 4, 1, f) == 1 &&
+               fwrite(&compat_hash, 8, 1, f) == 1 &&
+               fwrite(&resume_pos, 4, 1, f) == 1 &&
+               fwrite(&live_len, 4, 1, f) == 1 &&
+               fwrite(&hdf, 1, 1, f) == 1 &&
+               fwrite(pad, 3, 1, f) == 1 &&
+               fwrite(&blob_bytes, 8, 1, f) == 1 &&
+               fwrite(&chunks_bytes, 8, 1, f) == 1 &&
+               fwrite(&token_count, 8, 1, f) == 1 &&
+               fwrite(&stamp, 8, 1, f) == 1;
+    }
+
+    static bool read_meta_header(FILE* f, uint64_t& compat_hash, int& resume_pos, int& live_len, bool& has_df,
+                                 size_t& blob_bytes, size_t& chunks_bytes, size_t& token_count, uint64_t& stamp) {
+        uint32_t magic = 0, version = 0;
+        uint8_t hdf = 0, pad[3] = {0, 0, 0};
+        bool ok = true;
+        ok = ok && fread(&magic, 4, 1, f) == 1 && magic == DISK_MAGIC;
+        ok = ok && fread(&version, 4, 1, f) == 1 && version == DISK_VERSION;
+        ok = ok && fread(&compat_hash, 8, 1, f) == 1;
+        ok = ok && fread(&resume_pos, 4, 1, f) == 1 && resume_pos > 0;
+        ok = ok && fread(&live_len, 4, 1, f) == 1;
+        ok = ok && fread(&hdf, 1, 1, f) == 1;
+        ok = ok && fread(pad, 3, 1, f) == 1;
+        ok = ok && fread(&blob_bytes, 8, 1, f) == 1;
+        ok = ok && fread(&chunks_bytes, 8, 1, f) == 1;
+        ok = ok && fread(&token_count, 8, 1, f) == 1;
+        ok = ok && fread(&stamp, 8, 1, f) == 1;
+        has_df = (hdf != 0);
+        return ok && token_count >= (size_t)resume_pos && ((resume_pos & 63) == 0);
+    }
+
+    static bool fwrite_chunked(FILE* f, const uint8_t* ptr, size_t nbytes, size_t chunk = (64ULL << 20)) {
+        size_t off = 0;
+        while (off < nbytes) {
+            size_t n = std::min(chunk, nbytes - off);
+            if (fwrite(ptr + off, 1, n, f) != n) return false;
+            off += n;
+        }
+        return true;
+    }
+
+    static bool write_meta_atomic(const std::string& dir, uint64_t compat_hash, int resume_pos, int live_len,
+                                  bool has_df, const std::vector<int64_t>& tokens,
+                                  const uint8_t* blob_ptr, size_t blob_bytes,
+                                  size_t chunks_bytes, uint64_t stamp) {
+#if defined(_WIN32)
+        (void)dir; (void)compat_hash; (void)resume_pos; (void)live_len; (void)has_df;
+        (void)tokens; (void)blob_ptr; (void)blob_bytes; (void)chunks_bytes; (void)stamp;
+        return false;
+#else
+        std::string tmp_path = meta_file(dir) + ".tmp";
+        std::string fin_path = meta_file(dir);
+        FILE* f = fopen(tmp_path.c_str(), "wb");
+        if (!f) return false;
+        bool ok = write_meta_header(f, compat_hash, resume_pos, live_len, has_df,
+                                    blob_bytes, chunks_bytes, tokens.size(), stamp);
+        if (ok && !tokens.empty())
+            ok = fwrite(tokens.data(), sizeof(int64_t), tokens.size(), f) == tokens.size();
+        if (ok && blob_bytes > 0)
+            ok = fwrite_chunked(f, blob_ptr, blob_bytes);
+        if (ok) ok = (fflush(f) == 0);
+        if (ok) {
+            int fd = fileno(f);
+            if (fd >= 0) {
+                (void)fdatasync(fd);
+                (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            }
+        }
+        if (fclose(f) != 0) ok = false;
+        if (ok && rename(tmp_path.c_str(), fin_path.c_str()) != 0) ok = false;
+        if (!ok) remove(tmp_path.c_str());
+        return ok;
+#endif
+    }
+
+    std::string make_ctx_dir_path(uint64_t stamp) const {
+#if defined(_WIN32)
+        (void)stamp;
+        return std::string();
+#else
+        char path[512];
+        snprintf(path, sizeof(path), "%s/ctxdir_%08x_%016llx",
+                 disk_dir.c_str(), (unsigned)getpid(), (unsigned long long)stamp);
+        return std::string(path);
+#endif
+    }
+
+    std::string make_unique_ctx_dir(uint64_t& stamp) {
+#if defined(_WIN32)
+        (void)stamp;
+        return std::string();
+#else
+        std::string path = make_ctx_dir_path(stamp);
+        struct stat st{};
+        while (stat(path.c_str(), &st) == 0) {
+            stamp = ++clock_tick;
+            path = make_ctx_dir_path(stamp);
+        }
+        return path;
+#endif
+    }
+
+    static void clear_entry(Entry& e) {
+        if (!e.disk_path.empty()) remove_ctx_dir(e.disk_path);
+        e = Entry{};
     }
 
     void clear_disk_dir() {
@@ -483,12 +723,122 @@ struct ContextPool {
         struct dirent* ent;
         while ((ent = readdir(d)) != nullptr) {
             std::string name(ent->d_name);
-            if (name.size() > 8 && name.compare(0, 4, "ctx_") == 0 &&
-                name.compare(name.size() - 4, 4, ".bin") == 0) {
+            if (name == "." || name == "..") continue;
+            if (name.compare(0, 7, "ctxdir_") == 0) {
+                remove_ctx_dir(disk_dir + "/" + name);
+            } else if (name.compare(0, 4, "ctx_") == 0) {
                 remove((disk_dir + "/" + name).c_str());
             }
         }
         closedir(d);
+#endif
+    }
+
+    void load_disk_index(int max_seq, size_t expected_blob_bytes, const std::function<size_t(int)>& kv_bytes_fn) {
+#if defined(_WIN32)
+        (void)max_seq; (void)expected_blob_bytes; (void)kv_bytes_fn;
+        return;
+#else
+        if (disk_dir.empty()) return;
+        mkdir(disk_dir.c_str(), 0755);
+        DIR* d = opendir(disk_dir.c_str());
+        if (!d) return;
+        std::vector<std::string> dirs;
+        int removed = 0;
+        struct dirent* ent;
+        while ((ent = readdir(d)) != nullptr) {
+            std::string name(ent->d_name);
+            if (name == "." || name == "..") continue;
+            // Clean up legacy flat v1/v2 ctx_*.bin / ctx_*.tmp files
+            if (name.size() > 8 && name.compare(0, 4, "ctx_") == 0 &&
+                (name.compare(name.size() - 4, 4, ".bin") == 0 ||
+                 name.compare(name.size() - 4, 4, ".tmp") == 0)) {
+                remove((disk_dir + "/" + name).c_str());
+                removed++;
+                continue;
+            }
+            if (name.size() > 8 && name.compare(0, 7, "ctxdir_") == 0) {
+                dirs.push_back(disk_dir + "/" + name);
+            }
+        }
+        closedir(d);
+
+        uint64_t max_stamp = 0;
+        for (const auto& dir : dirs) {
+            // Remove any leftover .tmp files from crash mid-write
+            remove((meta_file(dir) + ".tmp").c_str());
+            remove((chunks_file(dir) + ".tmp").c_str());
+
+            std::string mp = meta_file(dir);
+            std::string cp = chunks_file(dir);
+            struct stat mst{}, cst{};
+            if (stat(mp.c_str(), &mst) != 0 || mst.st_size < (off_t)DISK_META_HEADER_BYTES ||
+                stat(cp.c_str(), &cst) != 0) {
+                remove_ctx_dir(dir);
+                removed++;
+                continue;
+            }
+            FILE* f = fopen(mp.c_str(), "rb");
+            if (!f) {
+                remove_ctx_dir(dir);
+                removed++;
+                continue;
+            }
+            uint64_t hdr_compat = 0, hdr_stamp = 0;
+            int resume_pos = 0, live_len = 0;
+            bool has_df = false;
+            size_t blob_bytes = 0, chunks_bytes = 0, token_count = 0;
+            bool ok = read_meta_header(f, hdr_compat, resume_pos, live_len, has_df,
+                                       blob_bytes, chunks_bytes, token_count, hdr_stamp);
+            if (ok) {
+                const size_t min_chunks = SEG_HEADER_BYTES + kv_bytes_fn(resume_pos);
+                const size_t expected_msz = DISK_META_HEADER_BYTES + token_count * sizeof(int64_t) + blob_bytes;
+                ok = (hdr_compat == compat_hash) &&
+                     (resume_pos > 0) && ((resume_pos & 63) == 0) && (resume_pos < max_seq) &&
+                     (blob_bytes == expected_blob_bytes) &&
+                     (token_count <= (size_t)max_seq + 64ULL) &&
+                     ((size_t)mst.st_size == expected_msz) &&
+                     (chunks_bytes >= min_chunks) &&
+                     ((size_t)cst.st_size >= chunks_bytes);
+            }
+            std::vector<int64_t> toks;
+            if (ok && token_count > 0) {
+                toks.resize(token_count);
+                ok = (fread(toks.data(), sizeof(int64_t), token_count, f) == token_count);
+            }
+            int fd = fileno(f);
+            if (fd >= 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            fclose(f);
+            if (!ok) {
+                remove_ctx_dir(dir);
+                removed++;
+                continue;
+            }
+            // Roll back any uncommitted trailing bytes from a crash mid-append
+            if ((size_t)cst.st_size > chunks_bytes) {
+                (void)truncate(cp.c_str(), (off_t)chunks_bytes);
+            }
+            Entry e;
+            e.tokens = std::move(toks);
+            e.resume_pos = resume_pos;
+            e.live_len = live_len;
+            e.has_df = has_df;
+            e.blob_bytes = blob_bytes;
+            e.stamp = (hdr_stamp > 0) ? hdr_stamp : (uint64_t)mst.st_mtime;
+            e.on_disk = true;
+            e.disk_path = dir;
+            e.chunks_bytes = chunks_bytes;
+            e.disk_bytes = chunks_bytes + (size_t)mst.st_size;
+            if (e.stamp > max_stamp) max_stamp = e.stamp;
+            entries.push_back(std::move(e));
+        }
+        if (max_stamp > clock_tick) clock_tick = max_stamp;
+        cleanup_disk();
+        trim_heap();
+        fprintf(stderr, "[kv-swap] ContextPool v3: restored %d disk chat(s) (%.1f MiB), removed %d stale/tmp, cap=%d / %.1f GiB\n",
+                disk_count(), (double)total_disk_bytes() / (1024.0 * 1024.0), removed,
+                max_disk_entries, (double)max_disk_bytes / (1024.0 * 1024.0 * 1024.0));
+        fflush(stderr);
 #endif
     }
 
@@ -499,131 +849,65 @@ struct ContextPool {
         return t;
     }
 
-    static void clear_entry(Entry& e) {
-        if (!e.disk_path.empty()) remove(e.disk_path.c_str());
-        e = Entry{};
-    }
-
-    bool save_to_disk(Entry& e) {
+    // Save a RAM-resident entry into a single-segment v3 directory on disk.
+    // Note: RAM entry stores layer-major kv[], so write_ram_kv_segment converts
+    // cleanly if a caller passes a layout callback; default writes flat blob.
+    bool save_to_disk(Entry& e, int num_qsa, const std::function<size_t(int)>& layer_bytes_fn) {
 #if defined(_WIN32)
-        (void)e;
+        (void)e; (void)num_qsa; (void)layer_bytes_fn;
         return false;
 #else
         if (disk_dir.empty() || e.resume_pos <= 0) return false;
-        if (!e.disk_path.empty() && access(e.disk_path.c_str(), F_OK) == 0) {
-            e.on_disk = true;
+        if (e.on_disk && !e.disk_path.empty()) {
             std::vector<uint8_t>().swap(e.kv);
             std::vector<uint8_t>().swap(e.blob);
             return true;
         }
         mkdir(disk_dir.c_str(), 0755);
-        char path[512];
-        snprintf(path, sizeof(path), "%s/ctx_%08x_%016llx.bin",
-                 disk_dir.c_str(), (unsigned)getpid(), (unsigned long long)e.stamp);
-        FILE* f = fopen(path, "wb");
-        if (!f) return false;
-        uint32_t magic = 0x43545850; // "CTXP"
-        uint32_t version = 1;
-        uint8_t hdf = e.has_df ? 1 : 0;
-        uint8_t pad[3] = {0, 0, 0};
-        size_t blob_bytes = e.blob.size();
-        size_t kv_size = e.kv.size();
-        size_t token_count = e.tokens.size();
-        bool ok = true;
-        ok = ok && fwrite(&magic, 4, 1, f) == 1;
-        ok = ok && fwrite(&version, 4, 1, f) == 1;
-        ok = ok && fwrite(&e.resume_pos, 4, 1, f) == 1;
-        ok = ok && fwrite(&e.live_len, 4, 1, f) == 1;
-        ok = ok && fwrite(&hdf, 1, 1, f) == 1;
-        ok = ok && fwrite(pad, 3, 1, f) == 1;
-        ok = ok && fwrite(&blob_bytes, 8, 1, f) == 1;
-        ok = ok && fwrite(&kv_size, 8, 1, f) == 1;
-        ok = ok && fwrite(&token_count, 8, 1, f) == 1;
-        if (ok && token_count > 0)
-            ok = fwrite(e.tokens.data(), sizeof(int64_t), token_count, f) == token_count;
-        if (ok && kv_size > 0)
-            ok = fwrite(e.kv.data(), 1, kv_size, f) == kv_size;
-        if (ok && blob_bytes > 0)
-            ok = fwrite(e.blob.data(), 1, blob_bytes, f) == blob_bytes;
-        if (ok) ok = (fflush(f) == 0);
-#if !defined(_WIN32)
+        uint64_t stamp = (e.stamp > 0) ? e.stamp : ++clock_tick;
+        std::string dir = make_unique_ctx_dir(stamp);
+        if (mkdir(dir.c_str(), 0755) != 0) return false;
+
+        FILE* cf = fopen(chunks_file(dir).c_str(), "wb");
+        if (!cf) { remove_ctx_dir(dir); return false; }
+        const size_t per_layer = layer_bytes_fn(e.resume_pos);
+        bool ok = write_seg_header(cf, 0u, (uint32_t)e.resume_pos);
+        if (ok && e.kv.size() == per_layer * (size_t)num_qsa && !e.kv.empty()) {
+            ok = fwrite_chunked(cf, e.kv.data(), e.kv.size());
+        } else {
+            ok = false;
+        }
+        if (ok) ok = (fflush(cf) == 0);
         if (ok) {
-            int fd = fileno(f);
+            int fd = fileno(cf);
             if (fd >= 0) {
                 (void)fdatasync(fd);
                 (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
             }
         }
-#endif
-        if (fclose(f) != 0) ok = false;
+        if (fclose(cf) != 0) ok = false;
+        const size_t chunks_bytes = SEG_HEADER_BYTES + e.kv.size();
+        if (ok) {
+            ok = write_meta_atomic(dir, compat_hash, e.resume_pos, e.live_len, e.has_df,
+                                   e.tokens, e.blob.data(), e.blob.size(), chunks_bytes, stamp);
+        }
         if (!ok) {
-            remove(path);
+            remove_ctx_dir(dir);
             return false;
         }
-        e.disk_path = path;
-        e.blob_bytes = blob_bytes;
+        e.stamp = stamp;
+        e.disk_path = dir;
+        e.chunks_bytes = chunks_bytes;
+        e.disk_bytes = chunks_bytes + DISK_META_HEADER_BYTES + e.tokens.size() * sizeof(int64_t) + e.blob.size();
         e.on_disk = true;
         std::vector<uint8_t>().swap(e.kv);
         std::vector<uint8_t>().swap(e.blob);
+        trim_heap();
         return true;
 #endif
     }
 
-    bool load_from_disk(Entry& e) {
-        if (!e.on_disk || e.disk_path.empty()) return false;
-        FILE* f = fopen(e.disk_path.c_str(), "rb");
-        if (!f) {
-            clear_entry(e);
-            return false;
-        }
-        uint32_t magic = 0, version = 0;
-        int resume_pos = 0, live_len = 0;
-        uint8_t hdf = 0, pad[3] = {0, 0, 0};
-        size_t blob_bytes = 0, kv_size = 0, token_count = 0;
-        bool ok = true;
-        ok = ok && fread(&magic, 4, 1, f) == 1 && magic == 0x43545850;
-        ok = ok && fread(&version, 4, 1, f) == 1 && version == 1;
-        ok = ok && fread(&resume_pos, 4, 1, f) == 1 && resume_pos > 0;
-        ok = ok && fread(&live_len, 4, 1, f) == 1;
-        ok = ok && fread(&hdf, 1, 1, f) == 1;
-        ok = ok && fread(pad, 3, 1, f) == 1;
-        ok = ok && fread(&blob_bytes, 8, 1, f) == 1;
-        ok = ok && fread(&kv_size, 8, 1, f) == 1;
-        ok = ok && fread(&token_count, 8, 1, f) == 1;
-        if (!ok || token_count < (size_t)resume_pos) {
-            fclose(f);
-            clear_entry(e);
-            return false;
-        }
-        e.resume_pos = resume_pos;
-        e.live_len = live_len;
-        e.has_df = (hdf != 0);
-        e.blob_bytes = blob_bytes;
-        e.tokens.resize(token_count);
-        e.kv.resize(kv_size);
-        e.blob.resize(blob_bytes);
-        if (ok && token_count > 0)
-            ok = fread(e.tokens.data(), sizeof(int64_t), token_count, f) == token_count;
-        if (ok && kv_size > 0)
-            ok = fread(e.kv.data(), 1, kv_size, f) == kv_size;
-        if (ok && blob_bytes > 0)
-            ok = fread(e.blob.data(), 1, blob_bytes, f) == blob_bytes;
-#if !defined(_WIN32)
-        {
-            int fd = fileno(f);
-            if (fd >= 0) (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-        }
-#endif
-        fclose(f);
-        if (!ok) {
-            clear_entry(e);
-            return false;
-        }
-        e.on_disk = false;
-        return true;
-    }
-
-    bool spill_lru_to_disk(int exclude_idx = -1) {
+    bool spill_lru_to_disk(int num_qsa, const std::function<size_t(int)>& layer_bytes_fn, int exclude_idx = -1) {
         if (disk_dir.empty()) return false;
         int victim = -1;
         uint64_t min_stamp = UINT64_MAX;
@@ -633,14 +917,22 @@ struct ContextPool {
             if (entries[i].stamp < min_stamp) { min_stamp = entries[i].stamp; victim = i; }
         }
         if (victim < 0) return false;
-        if (!save_to_disk(entries[victim])) return false;
+        if (!save_to_disk(entries[victim], num_qsa, layer_bytes_fn)) return false;
         cleanup_disk();
         return true;
     }
 
+    void spill_all_ram_to_disk(int num_qsa, const std::function<size_t(int)>& layer_bytes_fn, int exclude_idx = -1) {
+        if (disk_dir.empty()) return;
+        while (ram_count() > 0) {
+            if (!spill_lru_to_disk(num_qsa, layer_bytes_fn, exclude_idx)) break;
+        }
+        trim_heap();
+    }
+
     void cleanup_disk() {
-        int count = disk_count();
-        while (count > max_disk_entries) {
+        while (disk_count() > max_disk_entries ||
+               (max_disk_bytes > 0 && disk_count() > 1 && total_disk_bytes() > max_disk_bytes)) {
             int oldest = -1;
             uint64_t min_stamp = UINT64_MAX;
             for (int i = 0; i < (int)entries.size(); ++i) {
@@ -649,15 +941,14 @@ struct ContextPool {
             }
             if (oldest < 0) break;
             clear_entry(entries[oldest]);
-            count--;
         }
     }
 
-    void enforce_budget(int keep_idx = -1) {
+    void enforce_budget(int num_qsa, const std::function<size_t(int)>& layer_bytes_fn, int keep_idx = -1) {
         if (budget_bytes == 0) return;
         while (total_snapshot_bytes() > budget_bytes) {
-            if (!disk_dir.empty() && spill_lru_to_disk(keep_idx)) continue;
-            if (keep_idx >= 0 && !disk_dir.empty() && spill_lru_to_disk(-1)) continue;
+            if (!disk_dir.empty() && spill_lru_to_disk(num_qsa, layer_bytes_fn, keep_idx)) continue;
+            if (keep_idx >= 0 && !disk_dir.empty() && spill_lru_to_disk(num_qsa, layer_bytes_fn, -1)) continue;
             int victim = -1;
             uint64_t min_stamp = UINT64_MAX;
             for (int i = 0; i < (int)entries.size(); ++i) {
@@ -696,6 +987,24 @@ struct ContextPool {
         return best_idx;
     }
 
+    int find_longest_prefix(const std::vector<int64_t>& toks) const {
+        int best_idx = -1;
+        int best_resume = 0;
+        uint64_t best_stamp = 0;
+        for (int i = 0; i < (int)entries.size(); ++i) {
+            const Entry& e = entries[i];
+            if (e.resume_pos <= 0 || (size_t)e.resume_pos > toks.size()) continue;
+            if (lcp_len(e.tokens, toks) < (size_t)e.resume_pos) continue;
+            if (e.resume_pos > best_resume ||
+                (e.resume_pos == best_resume && e.stamp > best_stamp)) {
+                best_resume = e.resume_pos;
+                best_stamp = e.stamp;
+                best_idx = i;
+            }
+        }
+        return best_idx;
+    }
+
     int find_empty_slot() const {
         for (int i = 0; i < (int)entries.size(); ++i) {
             if (entries[i].resume_pos <= 0 && !entries[i].on_disk) return i;
@@ -703,7 +1012,8 @@ struct ContextPool {
         return -1;
     }
 
-    Entry& obtain(const std::vector<int64_t>& toks) {
+    Entry& obtain(const std::vector<int64_t>& toks, int num_qsa,
+                  const std::function<size_t(int)>& layer_bytes_fn, bool for_disk = false) {
         for (auto& e : entries) {
             if (e.resume_pos > 0 && e.tokens == toks) {
                 clear_entry(e);
@@ -711,10 +1021,12 @@ struct ContextPool {
                 return e;
             }
         }
-        while (ram_count() >= max_entries) {
-            if (!spill_lru_to_disk()) break;
+        if (!for_disk) {
+            while (ram_count() >= max_entries) {
+                if (!spill_lru_to_disk(num_qsa, layer_bytes_fn)) break;
+            }
         }
-        if (ram_count() < max_entries) {
+        if (for_disk || ram_count() < max_entries) {
             int empty = find_empty_slot();
             if (empty >= 0) {
                 clear_entry(entries[empty]);

@@ -860,6 +860,102 @@ def _chat_prefix_key(prompt_ids: List[int]) -> Optional[Tuple[int, int]]:
     return (n, zlib.crc32(arr) & 0xFFFFFFFF)
 
 
+class _PowerProfileGuard:
+    """Async ref-counted CPU power-profile hook (performance during active requests, idle profile otherwise)."""
+
+    def __init__(self, active_profile: str = "performance", idle_profile: str = "power-saver") -> None:
+        self.active_profile = str(active_profile)
+        self.idle_profile = str(idle_profile)
+        self._cond = threading.Condition(threading.Lock())
+        self._active = 0
+        self._desired = self.idle_profile
+        self._applied: Optional[str] = None
+        self._stopped = False
+        self._cmd_base = self._detect_cmd()
+        self._thread: Optional[threading.Thread] = None
+        if self._cmd_base is not None:
+            self._thread = threading.Thread(target=self._run, name="power-profile-guard", daemon=True)
+            self._thread.start()
+            sys.stderr.write(
+                f"[power] auto CPU profile ON (active={self.active_profile}, idle={self.idle_profile})\n"
+            )
+            sys.stderr.flush()
+        else:
+            sys.stderr.write("[power] auto CPU profile disabled (powerprofilesctl unavailable or unauthorized)\n")
+            sys.stderr.flush()
+
+    @staticmethod
+    def _detect_cmd() -> Optional[List[str]]:
+        if not sys.platform.startswith("linux") or not shutil.which("powerprofilesctl"):
+            return None
+        if os.geteuid() == 0:
+            return ["powerprofilesctl", "set"]
+        if shutil.which("sudo"):
+            try:
+                r = subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+                if r.returncode == 0:
+                    return ["sudo", "-n", "powerprofilesctl", "set"]
+            except Exception:
+                pass
+        return ["powerprofilesctl", "set"]
+
+    def _apply(self, profile: str) -> None:
+        if self._cmd_base is None or self._applied == profile:
+            return
+        try:
+            r = subprocess.run(
+                self._cmd_base + [profile],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            )
+            if r.returncode == 0:
+                self._applied = profile
+                sys.stderr.write(f"[power] profile -> {profile}\n")
+                sys.stderr.flush()
+        except Exception:
+            pass
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._stopped and self._desired == self._applied:
+                    self._cond.wait()
+                if self._stopped:
+                    return
+                target = self._desired
+            self._apply(target)
+
+    def acquire(self) -> None:
+        if self._cmd_base is None:
+            return
+        with self._cond:
+            self._active += 1
+            if self._active == 1:
+                self._desired = self.active_profile
+                self._cond.notify()
+
+    def release(self) -> None:
+        if self._cmd_base is None:
+            return
+        with self._cond:
+            if self._active > 0:
+                self._active -= 1
+            if self._active == 0:
+                self._desired = self.idle_profile
+                self._cond.notify()
+
+    def stop(self) -> None:
+        if self._cmd_base is None:
+            return
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+        self._apply(self.idle_profile)
+
+
 class _FIFOTurnLock:
     """Strict FIFO re-entrant turn lock with optional bounded same-chat sticky window."""
 
@@ -1616,6 +1712,7 @@ class ServerContext:
         self.last_finish_reason: str = ""
         self._mem_cache_ts: float = 0.0
         self._mem_cache: Dict[str, Any] = {}
+        self.power_guard: Optional[_PowerProfileGuard] = None
 
         # Resolve special token IDs dynamically from tokenizer (with verified Qwen4 fallbacks)
         def tok_id(tok_str: str, fallback: int) -> int:
@@ -1649,6 +1746,8 @@ class ServerContext:
         with self._stats_lock:
             self.requests_total += 1
             self.active_requests += 1
+        if self.power_guard is not None:
+            self.power_guard.acquire()
 
     def end_request(
         self,
@@ -1667,6 +1766,8 @@ class ServerContext:
                     self.last_avg_accept = float(stats.get("avg_accept", 1.0))
                 if finish_reason:
                     self.last_finish_reason = finish_reason
+        if self.power_guard is not None:
+            self.power_guard.release()
 
     def _get_gpu_memory_cached(self) -> Dict[str, Any]:
         now = time.monotonic()
@@ -3918,6 +4019,8 @@ def main() -> None:
     ap.add_argument("--vram-reserve-mb", type=int, default=None, help="VRAM reserve in MiB left free after loading experts (default: engine 384)")
     ap.add_argument("--ple-io", choices=["ram", "direct"], default=None, help="PLE n-gram table I/O mode: ram (default, 10.7 GiB pinned) or direct (O_DIRECT NVMe, saves 10.7 GiB RAM)")
     ap.add_argument("--ple-direct-cache", type=int, default=None, help="Exact-row cache size for --ple-io direct (0..524288; engine default 262144)")
+    ap.add_argument("--auto-power-profile", action="store_true", help="Switch CPU power profile to performance during active requests and back to idle profile immediately after (Linux powerprofilesctl)")
+    ap.add_argument("--idle-power-profile", choices=["power-saver", "balanced"], default="power-saver", help="Idle CPU profile when --auto-power-profile is enabled (default: power-saver)")
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
     ap.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default="high", help="Default Qwen4 reasoning effort")
@@ -4116,6 +4219,11 @@ def main() -> None:
         thinking_loop_guard=(not args.no_thinking_loop_guard),
         thinking_answer_reserve=args.thinking_answer_reserve,
     )
+    if args.auto_power_profile or os.environ.get("QWEN4_AUTO_POWER_PROFILE") == "1":
+        ctx.power_guard = _PowerProfileGuard(
+            active_profile="performance",
+            idle_profile=args.idle_power_profile,
+        )
     httpd.RequestHandlerClass = make_handler(ctx)
 
     def handle_sig(signum: int, _frame: Any) -> None:
@@ -4157,6 +4265,8 @@ def main() -> None:
     try:
         httpd.serve_forever()
     finally:
+        if ctx.power_guard is not None:
+            ctx.power_guard.stop()
         httpd.server_close()
         worker.stop()
 

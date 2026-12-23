@@ -891,6 +891,10 @@ def start_or_reuse_daemon(
         serve_cmd.extend(["--ple-io", str(_prof["ple_io"])])
     if _prof.get("ple_direct_cache") is not None:
         serve_cmd.extend(["--ple-direct-cache", str(_prof["ple_direct_cache"])])
+    if _prof.get("auto_power_profile"):
+        serve_cmd.append("--auto-power-profile")
+    if _prof.get("idle_power_profile"):
+        serve_cmd.extend(["--idle-power-profile", str(_prof["idle_power_profile"])])
     if api_key:
         serve_cmd.extend(["--api-key", api_key])
 

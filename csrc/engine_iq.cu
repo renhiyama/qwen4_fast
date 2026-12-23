@@ -3682,7 +3682,7 @@ struct Qwen4IQEngine {
 
     // Snapshot the live context into the pool (called before its VRAM state is
     // overwritten). No aligned checkpoint => cannot resume later; skipped.
-    void swap_out_current_context(bool force_disk = false) {
+    void swap_out_current_context(bool force_disk = false, int min_growth_tokens = 8192, bool quiet_skip = false) {
         if (!context_pool.enabled() || !prefix_cache.enabled) return;
         auto layer_fn = [this](int p) { return kv_swap_layer_bytes(p); };
         int sidx = prefix_cache.find_deepest_valid_slot();
@@ -3693,7 +3693,7 @@ struct Qwen4IQEngine {
         const size_t kv_bytes = kv_swap_layer_bytes(pos) * NUM_QSA_LAYERS;
         const size_t total_bytes = kv_bytes + slot.blob_bytes + slot.prefix_ids.size() * sizeof(int64_t);
 
-        constexpr int kMinSwapGrowthTokens = 8192;
+        const int kMinSwapGrowthTokens = std::max(1, min_growth_tokens);
         int prev_idx = context_pool.find_longest_prefix(slot.prefix_ids);
         int append_idx = -1;
         uint64_t supersede_stamp = 0;
@@ -3714,19 +3714,23 @@ struct Qwen4IQEngine {
                 const int growth = pos - ex.resume_pos;
                 if (growth == 0) {
                     ex.stamp = ++context_pool.clock_tick;
-                    fprintf(stderr, "[kv-swap] out pos=%d mode=skip-dup(%s) size=%.1fMiB ram=%d disk=%d\n",
-                            pos, valid_disk ? "disk" : "ram",
-                            (double)(kv_bytes + slot.blob_bytes) / (1024.0 * 1024.0),
-                            context_pool.ram_count(), context_pool.disk_count());
-                    fflush(stderr);
+                    if (!quiet_skip) {
+                        fprintf(stderr, "[kv-swap] out pos=%d mode=skip-dup(%s) size=%.1fMiB ram=%d disk=%d\n",
+                                pos, valid_disk ? "disk" : "ram",
+                                (double)(kv_bytes + slot.blob_bytes) / (1024.0 * 1024.0),
+                                context_pool.ram_count(), context_pool.disk_count());
+                        fflush(stderr);
+                    }
                     return;
                 }
                 if (growth > 0 && growth < kMinSwapGrowthTokens) {
                     ex.stamp = ++context_pool.clock_tick;
-                    fprintf(stderr, "[kv-swap] out pos=%d mode=skip-small(%s,prev=%d,+%dtok) ram=%d disk=%d\n",
-                            pos, valid_disk ? "disk" : "ram", ex.resume_pos, growth,
-                            context_pool.ram_count(), context_pool.disk_count());
-                    fflush(stderr);
+                    if (!quiet_skip) {
+                        fprintf(stderr, "[kv-swap] out pos=%d mode=skip-small(%s,prev=%d,+%dtok) ram=%d disk=%d\n",
+                                pos, valid_disk ? "disk" : "ram", ex.resume_pos, growth,
+                                context_pool.ram_count(), context_pool.disk_count());
+                        fflush(stderr);
+                    }
                     return;
                 }
                 if (growth >= kMinSwapGrowthTokens) {
@@ -5067,11 +5071,26 @@ int main(int argc, char** argv) {
                 fflush(stderr);
             }
             eng.log_ple_stats();
+            // Coarse crash-safety checkpoint for the active chat (>=32K pos, +32K growth):
+            // low SSD wear via CTXP v3 append-only, loses <32K tok on sudden earlyoom kills.
+            if (eng.context_pool.enabled() && !eng.context_pool.disk_dir.empty() && eng.prefix_cache.enabled) {
+                int sidx = eng.prefix_cache.find_deepest_valid_slot();
+                if (sidx >= 0 && eng.prefix_cache.slots[sidx].pos >= 32768) {
+                    eng.swap_out_current_context(/*force_disk=*/true, /*min_growth_tokens=*/32768, /*quiet_skip=*/true);
+                }
+            }
             // PR #8/#6: on a cache hit only the unreused suffix is freshly prefilled.
             double pf_tps = (pf_s > 0.0) ? ((double)eng.pf_last_prefilled / pf_s) : 0.0;
             double dec_tps = (out.size() > 1 && dec_s > 0.0) ? ((double)(out.size() - 1) / dec_s) : 0.0;
             printf("DONE %zu %.1f %.1f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
             fflush(stdout);
+        }
+        // Clean shutdown flush (QUIT / stdin EOF from `qwen4 stop` or restart_256k.sh)
+        if (eng.context_pool.enabled() && !eng.context_pool.disk_dir.empty() && eng.prefix_cache.enabled) {
+            int sidx = eng.prefix_cache.find_deepest_valid_slot();
+            if (sidx >= 0 && eng.prefix_cache.slots[sidx].pos >= 16384) {
+                eng.swap_out_current_context(/*force_disk=*/true, /*min_growth_tokens=*/1, /*quiet_skip=*/false);
+            }
         }
         return 0;
     }

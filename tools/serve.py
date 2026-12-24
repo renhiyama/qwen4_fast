@@ -507,6 +507,162 @@ def build_default_engine_cmd(
     return cmd, desc
 
 
+
+def _decode_image_url_to_pil(url: str):
+    """Decode a data URI, local path, or http(s) URL into an RGB PIL.Image."""
+    import base64
+    import io
+    from PIL import Image
+
+    if url.startswith("data:"):
+        comma = url.find(",")
+        if comma < 0:
+            raise ValueError("Invalid data URI for image")
+        raw = base64.b64decode(url[comma + 1 :])
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+    if url.startswith("http://") or url.startswith("https://"):
+        req = urllib.request.Request(url, headers={"User-Agent": "qwen4_fast/1.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read()
+        return Image.open(io.BytesIO(raw)).convert("RGB")
+    if url.startswith("file://"):
+        url = url[7:]
+    p = Path(url).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"Image file not found: {p}")
+    return Image.open(p).convert("RGB")
+
+
+def _extract_image_source(part: Dict[str, Any]) -> Optional[str]:
+    ptype = part.get("type")
+    if ptype == "image_url":
+        iu = part.get("image_url")
+        if isinstance(iu, str):
+            return iu
+        if isinstance(iu, dict) and isinstance(iu.get("url"), str):
+            return iu["url"]
+    elif ptype == "input_image":
+        iu = part.get("image_url")
+        if isinstance(iu, str):
+            return iu
+        if isinstance(iu, dict) and isinstance(iu.get("url"), str):
+            return iu["url"]
+    elif ptype == "image":
+        if isinstance(part.get("url"), str):
+            return part["url"]
+        src = part.get("source")
+        if isinstance(src, dict):
+            if src.get("type") == "base64" and isinstance(src.get("data"), str):
+                mt = src.get("media_type") or "image/png"
+                return f"data:{mt};base64,{src['data']}"
+            if src.get("type") == "url" and isinstance(src.get("url"), str):
+                return src["url"]
+    return None
+
+
+def encode_images_on_demand_cpu(
+    mmproj_path: str,
+    vision_bin: str,
+    messages: List[Dict[str, Any]],
+    max_dim: int = 768,
+) -> Tuple[List[Dict[str, Any]], Optional[str], int]:
+    """Replace image parts with <|vision_start|><|image_pad|>*N<|vision_end|> and encode via CPU helper.
+
+    Returns (updated_messages, tmp_bf16_path_or_None, total_vis_tokens).
+    The CPU helper mmaps mmproj, writes [N, 2048] BF16, and exits immediately (0 MiB resident).
+    """
+    import struct
+    import tempfile
+    from PIL import Image
+
+    has_any = False
+    for msg in messages:
+        c = msg.get("content")
+        if isinstance(c, list) and any(isinstance(part, dict) and _extract_image_source(part) for part in c):
+            has_any = True
+            break
+    if not has_any:
+        return messages, None, 0
+
+    out_blobs: List[bytes] = []
+    total_tok = 0
+    new_messages: List[Dict[str, Any]] = []
+    for msg in messages:
+        c = msg.get("content")
+        if not isinstance(c, list):
+            new_messages.append(msg)
+            continue
+        new_parts = []
+        for part in c:
+            if not isinstance(part, dict):
+                new_parts.append(part)
+                continue
+            url = _extract_image_source(part)
+            if not url:
+                new_parts.append(part)
+                continue
+            img = _decode_image_url_to_pil(url)
+            w, h = img.size
+            scale = min(1.0, float(max_dim) / max(w, h)) if max(w, h) > max_dim else 1.0
+            nw = max(64, int(round((w * scale) / 32.0)) * 32)
+            nh = max(64, int(round((h * scale) / 32.0)) * 32)
+            if (nw, nh) != (w, h):
+                img = img.resize((nw, nh), Image.BICUBIC)
+            n_tok = (nh // 32) * (nw // 32)
+            rgb = img.tobytes()
+            # Normalize RGB uint8 -> float32 CHW in [-1, 1] (mean=0.5, std=0.5)
+            lut = [(i / 255.0 - 0.5) * 2.0 for i in range(256)]
+            ch_r = [lut[b] for b in rgb[0::3]]
+            ch_g = [lut[b] for b in rgb[1::3]]
+            ch_b = [lut[b] for b in rgb[2::3]]
+            fd_in, in_path = tempfile.mkstemp(prefix="q4vis_in_", suffix=".bin")
+            fd_out, out_path = tempfile.mkstemp(prefix="q4vis_out_", suffix=".bin")
+            os.close(fd_in)
+            os.close(fd_out)
+            try:
+                with open(in_path, "wb") as fin:
+                    fin.write(struct.pack(f"<{len(ch_r)}f", *ch_r))
+                    fin.write(struct.pack(f"<{len(ch_g)}f", *ch_g))
+                    fin.write(struct.pack(f"<{len(ch_b)}f", *ch_b))
+                t0 = time.monotonic()
+                proc = subprocess.run(
+                    [vision_bin, mmproj_path, in_path, str(nh), str(nw), out_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError(f"Vision encoder failed (rc={proc.returncode}): {proc.stderr.strip()}")
+                blob = Path(out_path).read_bytes()
+                want = n_tok * 2048 * 2
+                if len(blob) != want:
+                    raise RuntimeError(f"Vision embedding size mismatch: got={len(blob)} want={want}")
+                sys.stderr.write(f"[vision] encoded {w}x{h} -> {nw}x{nh} ({n_tok} tok) on CPU in {time.monotonic()-t0:.2f}s\n")
+                sys.stderr.flush()
+                out_blobs.append(blob)
+                total_tok += n_tok
+            finally:
+                for tp in (in_path, out_path):
+                    try:
+                        os.unlink(tp)
+                    except OSError:
+                        pass
+            placeholder = "<|vision_start|>" + ("<|image_pad|>" * n_tok) + "<|vision_end|>"
+            new_parts.append({"type": "text", "text": placeholder})
+        nm = dict(msg)
+        nm["content"] = new_parts
+        new_messages.append(nm)
+
+    if total_tok == 0:
+        return new_messages, None, 0
+    fd_comb, comb_path = tempfile.mkstemp(prefix="q4vis_emb_", suffix=".bin")
+    os.close(fd_comb)
+    with open(comb_path, "wb") as fc:
+        for b in out_blobs:
+            fc.write(b)
+    return new_messages, comb_path, total_tok
+
+
 def normalize_messages_for_qwen4(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Normalize OpenAI/OpenCode messages so Qwen4's chat_template.jinja never trips on parts or tool args."""
     out: List[Dict[str, Any]] = []
@@ -1296,6 +1452,8 @@ class EngineWorker:
         frequency_penalty: float = 0.0,
         repetition_penalty: float = 1.0,
         min_p: float = 0.0,
+        vis_embs_path: Optional[str] = None,
+        vis_embs_count: int = 0,
     ) -> Iterable[Tuple[str, Any]]:
         """
         Yield ('tokens', [id, ...]) as each speculative verify step completes,
@@ -1325,7 +1483,8 @@ class EngineWorker:
                     or min_p != 0.0
                 )
             )
-            if self.delta_prompt_supported and prompt_ids:
+            has_vis = bool(vis_embs_path and vis_embs_count > 0)
+            if (not has_vis) and self.delta_prompt_supported and prompt_ids:
                 cur_arr = _prompt_to_i64_array(prompt_ids)
                 if self._last_prompt_arr is not None and len(self._last_prompt_arr) >= 64:
                     lcp, crc = _lcp_and_crc32(self._last_prompt_arr, cur_arr)
@@ -1370,8 +1529,17 @@ class EngineWorker:
                     self.proc.stdin.write(full_line)
                     self.proc.stdin.flush()
 
+            if has_vis:
+                assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+                self.proc.stdin.write(f"VIS_EMBS {vis_embs_count} {vis_embs_path}\n")
+                self.proc.stdin.flush()
+                vres = self.proc.stdout.readline().strip()
+                if vres != "OK":
+                    raise RuntimeError(f"VIS_EMBS failed: {vres!r}")
             _send(req_line)
-            if cur_arr is not None and self.delta_prompt_supported:
+            if has_vis:
+                self._last_prompt_arr = None
+            elif cur_arr is not None and self.delta_prompt_supported:
                 self._last_prompt_arr = cur_arr
 
             finished = False
@@ -1684,7 +1852,11 @@ class ServerContext:
         self.default_max_tokens = default_max_tokens
         self.backend_desc = backend_desc
         self.max_seq = max_seq
+        self.mmproj_path: Optional[str] = None
+        self.vision_bin: Optional[str] = None
+        self.vision_max_dim: int = 768
         self.vision_enabled = False
+        self._tls_vis = threading.local()
         self.track = track
         self.api_key = api_key
         self._temp_explicit = default_temp is not None
@@ -1923,15 +2095,31 @@ class ServerContext:
             and self.thinking_answer_reserve > 0
             and max_tokens > 64
         )
+        vis_path = getattr(self._tls_vis, "path", None)
+        vis_count = int(getattr(self._tls_vis, "count", 0) or 0)
+        self._tls_vis.path = None
+        self._tls_vis.count = 0
         if think_budget is None and not use_loop_guard and not use_answer_reserve:
-            return self.worker.stream_tokens(
+            def _wrap_vis(gen, vp):
+                try:
+                    yield from gen
+                finally:
+                    if vp:
+                        try:
+                            os.unlink(vp)
+                        except OSError:
+                            pass
+            g = self.worker.stream_tokens(
                 prompt_ids, max_tokens, self.stop_ids,
                 mode=mode, temperature=temperature, top_p=top_p, top_k=top_k, seed=seed,
+                vis_embs_path=vis_path, vis_embs_count=vis_count,
                 **pen_kw,
             )
+            return _wrap_vis(g, vis_path) if vis_path else g
         return self._stream_reply_budgeted(
             prompt_ids, max_tokens, think_budget, mode, temperature, top_p, top_k, seed,
             pen_kw=pen_kw, loop_guard=use_loop_guard, answer_reserve=use_answer_reserve,
+            vis_embs_path=vis_path, vis_embs_count=vis_count,
         )
 
     def _stream_reply_budgeted(
@@ -1947,6 +2135,8 @@ class ServerContext:
         pen_kw: Optional[Dict[str, Any]] = None,
         loop_guard: bool = False,
         answer_reserve: bool = False,
+        vis_embs_path: Optional[str] = None,
+        vis_embs_count: int = 0,
     ) -> Iterable[Tuple[str, Any]]:
         """
         Generate at most `budget` tokens first (or watch for repeating loops inside `<think>` when
@@ -1988,64 +2178,72 @@ class ServerContext:
             if (turn_lock is not None and hasattr(turn_lock, "turn"))
             else (turn_lock if turn_lock is not None else contextlib.nullcontext())
         )
-        with turn_cm:
-            while True:
-                n_new = 0
-                loop_hit = False
-                stats: Dict[str, Any] = {}
-                gen = self.worker.stream_tokens(
-                    prompt_ids + written if written else prompt_ids, max_new, self.stop_ids,
-                    mode=mode, temperature=temp, top_p=top_p, top_k=top_k, seed=seed,
-                    **extra_pen,
-                )
-                try:
-                    for ev_type, payload in gen:
-                        if ev_type == "done":
-                            stats = payload
-                            break
-                        # A speculative burst must not carry the reply past max_new: drop what would
-                        keep = payload[:max_new - n_new]
-                        if not keep:
-                            continue
-                        for tid in keep:
-                            if tid in self.stop_ids:
-                                stopped = True
-                            elif in_tool:
-                                in_tool = tid != self.id_tc_end
-                            elif tid == self.id_think_start:
-                                in_think = True
-                            elif tid == self.id_think_end:
-                                in_think = False
-                            elif tid == self.id_tc_start:
-                                in_tool = True
-                            elif in_think and loop_guard and not close_len:
-                                think_toks.append(tid)
-                        n_new += len(keep)
-                        written.extend(keep)
-                        yield ("tokens", keep)
-                        if loop_guard and in_think and not close_len and not stopped:
-                            if detect_thinking_loop(think_toks) > 0:
-                                loop_hit = True
+        try:
+            with turn_cm:
+                while True:
+                    n_new = 0
+                    loop_hit = False
+                    stats: Dict[str, Any] = {}
+                    gen = self.worker.stream_tokens(
+                        prompt_ids + written if written else prompt_ids, max_new, self.stop_ids,
+                        mode=mode, temperature=temp, top_p=top_p, top_k=top_k, seed=seed,
+                        vis_embs_path=vis_embs_path, vis_embs_count=vis_embs_count,
+                        **extra_pen,
+                    )
+                    try:
+                        for ev_type, payload in gen:
+                            if ev_type == "done":
+                                stats = payload
                                 break
-                finally:
-                    gen.close()  # Drains any cancelled generation before a follow-up phase or lock release
-                phases.append((n_new, stats))
-                left = room - len(written)
-                if stopped or left <= 0 or (not loop_hit and (budget <= 0 or n_new < max_new)):
-                    break
-                if in_think and not close_len and left > 1:
-                    # Budget reached or thinking loop detected mid-thought, with room for a close + answer.
-                    # Leave the note out when it would not leave the answer a token.
-                    note_ids = self.think_loop_note_ids if loop_hit else self.think_close_note_ids
-                    close_ids = (note_ids if left > len(note_ids) + 1 else []) + [self.id_think_end]
-                    close_len = len(close_ids)
-                    written.extend(close_ids)
-                    yield ("tokens", close_ids)
-                    in_think = False
-                    temp = answer_temp
-                elif loop_hit:
-                    break
-                max_new = max(1, room - len(written))
+                            # A speculative burst must not carry the reply past max_new: drop what would
+                            keep = payload[:max_new - n_new]
+                            if not keep:
+                                continue
+                            for tid in keep:
+                                if tid in self.stop_ids:
+                                    stopped = True
+                                elif in_tool:
+                                    in_tool = tid != self.id_tc_end
+                                elif tid == self.id_think_start:
+                                    in_think = True
+                                elif tid == self.id_think_end:
+                                    in_think = False
+                                elif tid == self.id_tc_start:
+                                    in_tool = True
+                                elif in_think and loop_guard and not close_len:
+                                    think_toks.append(tid)
+                            n_new += len(keep)
+                            written.extend(keep)
+                            yield ("tokens", keep)
+                            if loop_guard and in_think and not close_len and not stopped:
+                                if detect_thinking_loop(think_toks) > 0:
+                                    loop_hit = True
+                                    break
+                    finally:
+                        gen.close()  # Drains any cancelled generation before a follow-up phase or lock release
+                    phases.append((n_new, stats))
+                    left = room - len(written)
+                    if stopped or left <= 0 or (not loop_hit and (budget <= 0 or n_new < max_new)):
+                        break
+                    if in_think and not close_len and left > 1:
+                        # Budget reached or thinking loop detected mid-thought, with room for a close + answer.
+                        # Leave the note out when it would not leave the answer a token.
+                        note_ids = self.think_loop_note_ids if loop_hit else self.think_close_note_ids
+                        close_ids = (note_ids if left > len(note_ids) + 1 else []) + [self.id_think_end]
+                        close_len = len(close_ids)
+                        written.extend(close_ids)
+                        yield ("tokens", close_ids)
+                        in_think = False
+                        temp = answer_temp
+                    elif loop_hit:
+                        break
+                    max_new = max(1, room - len(written))
+        finally:
+            if vis_embs_path:
+                try:
+                    os.unlink(vis_embs_path)
+                except OSError:
+                    pass
         if len(phases) == 1:
             yield ("done", phases[0][1])
             return
@@ -2072,6 +2270,21 @@ class ServerContext:
         body: Dict[str, Any],
     ) -> Tuple[List[int], bool]:
         """Encode OpenAI chat messages using Qwen4's exact Jinja template. Returns (ids, starts_in_think)."""
+        # Clear any leftover TLS vision state from a prior request
+        _prev_vp = getattr(self._tls_vis, "path", None)
+        if _prev_vp:
+            try:
+                os.unlink(_prev_vp)
+            except OSError:
+                pass
+        self._tls_vis.path = None
+        self._tls_vis.count = 0
+        if self.vision_enabled and self.mmproj_path and self.vision_bin:
+            messages, _vp, _vc = encode_images_on_demand_cpu(
+                self.mmproj_path, self.vision_bin, messages, max_dim=self.vision_max_dim
+            )
+            self._tls_vis.path = _vp
+            self._tls_vis.count = _vc
         norm_msgs = normalize_messages_for_qwen4(messages)
         ctk = body.get("chat_template_kwargs") or {}
         if not isinstance(ctk, dict):
@@ -4018,6 +4231,8 @@ def main() -> None:
     ap.add_argument("--pf-chunk", type=int, default=None, help="Prefill chunk size (1024|2048|4096|8192; smaller frees VRAM for hot experts)")
     ap.add_argument("--vram-reserve-mb", type=int, default=None, help="VRAM reserve in MiB left free after loading experts (default: engine 384)")
     ap.add_argument("--ple-io", choices=["ram", "direct"], default=None, help="PLE n-gram table I/O mode: ram (default, 10.7 GiB pinned) or direct (O_DIRECT NVMe, saves 10.7 GiB RAM)")
+    ap.add_argument("--mmproj", type=str, default=None, help="Path to mmproj-BF16.gguf for on-demand CPU vision")
+    ap.add_argument("--vision-max-dim", type=int, default=768, help="Max image side length for CPU vision encoder")
     ap.add_argument("--ple-direct-cache", type=int, default=None, help="Exact-row cache size for --ple-io direct (0..524288; engine default 262144)")
     ap.add_argument("--auto-power-profile", action="store_true", help="Switch CPU power profile to performance during active requests and back to idle profile immediately after (Linux powerprofilesctl)")
     ap.add_argument("--idle-power-profile", choices=["power-saver", "balanced"], default="power-saver", help="Idle CPU profile when --auto-power-profile is enabled (default: power-saver)")
@@ -4219,6 +4434,17 @@ def main() -> None:
         thinking_loop_guard=(not args.no_thinking_loop_guard),
         thinking_answer_reserve=args.thinking_answer_reserve,
     )
+    if args.mmproj:
+        mp = Path(args.mmproj).expanduser()
+        vb = repo_root / "qwen4_vision_cpu"
+        if mp.is_file() and vb.is_file():
+            ctx.mmproj_path = str(mp)
+            ctx.vision_bin = str(vb)
+            ctx.vision_max_dim = max(64, int(args.vision_max_dim))
+            ctx.vision_enabled = True
+            print(f"[vision] on-demand CPU vision ON (mmproj={mp.name}, max_dim={ctx.vision_max_dim}, 0 MiB VRAM/RAM idle)")
+        else:
+            print(f"[vision] WARNING: --mmproj requested but missing file(s): mmproj={mp.is_file()} bin={vb.is_file()}")
     if args.auto_power_profile or os.environ.get("QWEN4_AUTO_POWER_PROFILE") == "1":
         ctx.power_guard = _PowerProfileGuard(
             active_profile="performance",

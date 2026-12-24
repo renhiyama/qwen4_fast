@@ -392,6 +392,28 @@ static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t byte
 // ============================================================================
 // Main Multi-Arch Qwen4 IQ Engine
 // ============================================================================
+
+static constexpr int64_t Q4_IMAGE_PAD_TOKEN = 248056;
+
+// Overwrite hyper_out[b, 0..3 * HIDDEN_SIZE] with precomputed vision embeddings for <|image_pad|> tokens.
+__global__ void __launch_bounds__(256) k_vis_embed_overwrite_iq(
+    const int* __restrict__ vis_map,            // [B] -> row index in vis_embs, or -1 for text tokens
+    const __nv_bfloat16* __restrict__ vis_embs, // [N_vis, HIDDEN_SIZE]
+    __nv_bfloat16* __restrict__ hyper_out       // [B, 8192]
+) {
+    int b = blockIdx.x;
+    int row = vis_map[b];
+    if (row < 0) return;
+    int tid = blockIdx.y * 256 + threadIdx.x;
+    if (tid >= HIDDEN_SIZE) return;
+    __nv_bfloat16 v = vis_embs[(size_t)row * HIDDEN_SIZE + tid];
+    __nv_bfloat16* dst = hyper_out + (size_t)b * HC_DIM;
+    dst[0 * HIDDEN_SIZE + tid] = v;
+    dst[1 * HIDDEN_SIZE + tid] = v;
+    dst[2 * HIDDEN_SIZE + tid] = v;
+    dst[3 * HIDDEN_SIZE + tid] = v;
+}
+
 struct Qwen4IQEngine {
     cudaStream_t stream      = nullptr;
     cudaStream_t stream_aux  = nullptr;
@@ -599,6 +621,17 @@ struct Qwen4IQEngine {
 
     // Scratch / Activations (sized for pf_chunk = 256!)
     int64_t* d_tok_ids    = nullptr; // [pf_chunk]
+    // On-demand vision embedding override (allocated only during a vision request's prefill; 0 bytes idle!)
+    __nv_bfloat16* d_vis_embs = nullptr;
+    int*     d_vis_tok_map    = nullptr;
+    int      vis_embs_count   = 0;
+    bool     vis_chunk_active = false;
+    void free_vis_embs() {
+        if (d_vis_embs)    { cudaFree(d_vis_embs);    d_vis_embs = nullptr; }
+        if (d_vis_tok_map) { cudaFree(d_vis_tok_map); d_vis_tok_map = nullptr; }
+        vis_embs_count   = 0;
+        vis_chunk_active = false;
+    }
     int64_t* d_out_ids    = nullptr; // [max_verify_T]
     // Exact Qwen4 top-k / top-p / temp sampling buffers (allocated only when enable_sampling==true)
     bool     enable_sampling = false;
@@ -2399,6 +2432,9 @@ struct Qwen4IQEngine {
 
         // 1. Embed + widen to 4 streams [B, 8192]
         k_embed_widen_iq<<<dim3(B, 8), 256, 0, stream>>>(d_tok_ids, d_embed, d_hyper);
+        if (vis_chunk_active && d_vis_embs != nullptr && d_vis_tok_map != nullptr) {
+            k_vis_embed_overwrite_iq<<<dim3(B, 8), 256, 0, stream>>>(d_vis_tok_map, d_vis_embs, d_hyper);
+        }
         // Initial grouped RMSNorm for Layer 0 attn HC
         k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, layers[0].ahc_norm, d_normed, need_dense_q8 ? d_q8_8192 : nullptr);
 
@@ -3888,9 +3924,15 @@ struct Qwen4IQEngine {
         pf_last_prefilled = 0;
         // PR #8/#6 (opt-in): resume from the deepest checkpoint still resident in KV.
         // A hit also needs to restore the DFlash anchor and reset the tree state.
+        const bool has_vis = (vis_embs_count > 0 && d_vis_embs != nullptr);
         int start_pos = 0;
-        int slot_idx = prefix_cache.find_best_slot(ids);
-        if (slot_idx >= 0) {
+        int slot_idx = has_vis ? -1 : prefix_cache.find_best_slot(ids);
+        if (has_vis) {
+            if (context_pool.enabled()) {
+                swap_out_current_context(false);
+            }
+            reset_state();
+        } else if (slot_idx >= 0) {
             if (adapt_dma_pending) {  // adaptive-DMA safety: never restore over in-flight swaps
                 CUDA_CHECK(cudaStreamSynchronize(stream_copy));
                 adapt_dma_pending = false;
@@ -3966,8 +4008,10 @@ struct Qwen4IQEngine {
         }
         // PR #8/#6: checkpoint at the last boundary this loop reaches anyway, so chunk boundaries stay
         // identical with cache on/off and on resume; DFlash window is anchored to it for independence from N.
-        int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
-        int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
+        int ckpt_target = (!has_vis && prefix_cache.enabled) ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
+        int vis_cursor = 0;
+        std::vector<int> vis_chunk_map;
+        int df_win_start = std::max(0, ((!has_vis && prefix_cache.enabled) ? ckpt_target : N) - DF_SLIDING_WIN);
         std::future<std::string> next_ple;
         for (int p = start_pos; p < N; p += pf_chunk) {
             int B = std::min(pf_chunk, N - p);
@@ -4014,7 +4058,26 @@ struct Qwen4IQEngine {
                     return err;
                 });
             }
+            vis_chunk_active = false;
+            if (has_vis) {
+                vis_chunk_map.assign(B, -1);
+                bool any_img = false;
+                for (int bi = 0; bi < B; ++bi) {
+                    if (ids[p + bi] == Q4_IMAGE_PAD_TOKEN && vis_cursor < vis_embs_count) {
+                        vis_chunk_map[bi] = vis_cursor++;
+                        any_img = true;
+                    }
+                }
+                if (any_img) {
+                    if (!d_vis_tok_map) {
+                        CUDA_CHECK(cudaMalloc(&d_vis_tok_map, (size_t)pf_chunk * sizeof(int)));
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(d_vis_tok_map, vis_chunk_map.data(), (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
+                    vis_chunk_active = true;
+                }
+            }
             forward_target_body(B, false, sparse, nullptr, p, is_last, false, &single_ple);
+            vis_chunk_active = false;
             ple_stage_done();
             // Mirror k_ple_prev_commit_iq (non-verify: commits the chunk's last two tokens)
             if (B >= 2) { h_ple_prev_cpu[0] = ids[p + B - 2]; h_ple_prev_cpu[1] = ids[p + B - 1]; }
@@ -4032,6 +4095,10 @@ struct Qwen4IQEngine {
                     cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
                     d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
             }
+        }
+        if (has_vis) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            free_vis_embs();
         }
         pf_last_prefilled = (uint64_t)(N - start_pos);
         int64_t next_tok = 0;
@@ -4944,7 +5011,42 @@ int main(int argc, char** argv) {
             size_t delta_plen = 0;
             uint32_t delta_crc = 0;
 
-            if (cmd == "GEN_S" || cmd == "GEN_DS" || cmd == "GEN_SP" || cmd == "GEN_DSP") {
+            if (cmd == "VIS_EMBS") {
+                int n_vis = 0;
+                if (!parse_i32_tok(n_vis) || n_vis <= 0 || n_vis > 16384) {
+                    eng.free_vis_embs();
+                    printf("ERR bad_vis_count\n");
+                    fflush(stdout);
+                    continue;
+                }
+                while (p < end && (*p == ' ' || *p == '\t')) ++p;
+                std::string vpath(p, (size_t)(end - p));
+                if (vpath.empty()) {
+                    eng.free_vis_embs();
+                    printf("ERR bad_vis_path\n");
+                    fflush(stdout);
+                    continue;
+                }
+                const size_t nbytes = (size_t)n_vis * HIDDEN_SIZE * sizeof(__nv_bfloat16);
+                std::vector<uint8_t> hbuf(nbytes);
+                FILE* vf = std::fopen(vpath.c_str(), "rb");
+                size_t got = vf ? std::fread(hbuf.data(), 1, nbytes, vf) : 0;
+                if (vf) std::fclose(vf);
+                if (!vf || got != nbytes) {
+                    eng.free_vis_embs();
+                    printf("ERR vis_read_failed\n");
+                    fflush(stdout);
+                    continue;
+                }
+                eng.free_vis_embs();
+                CUDA_CHECK(cudaMalloc(&eng.d_vis_embs, nbytes));
+                CUDA_CHECK(cudaMemcpy(eng.d_vis_embs, hbuf.data(), nbytes, cudaMemcpyHostToDevice));
+                eng.vis_embs_count = n_vis;
+                printf("OK\n");
+                fflush(stdout);
+                continue;
+            }
+                        if (cmd == "GEN_S" || cmd == "GEN_DS" || cmd == "GEN_SP" || cmd == "GEN_DSP") {
                 is_delta = (cmd == "GEN_DS" || cmd == "GEN_DSP");
                 const bool has_pen = (cmd == "GEN_SP" || cmd == "GEN_DSP");
                 auto mode_t = next_tok();

@@ -866,11 +866,13 @@ def start_or_reuse_daemon(
         "--host", host,
         "--port", str(port),
     ]
-    if prec_flag in ("--fp4", "--fp6"):
-        serve_cmd.append(prec_flag)
     # Persisted server profile (state.json): context size / KV precision /
     # host-RAM context-swap pool. Absent keys fall through to serve.py defaults.
     _prof = _load_json(STATE_FILE)
+    if _prof.get("iq_model"):
+        serve_cmd.extend(["--iq-model", str(_prof["iq_model"])])
+    elif prec_flag in ("--fp4", "--fp6"):
+        serve_cmd.append(prec_flag)
     if _prof.get("max_seq"):
         serve_cmd.extend(["--max-seq", str(_prof["max_seq"])])
     if _prof.get("kv"):
@@ -895,6 +897,8 @@ def start_or_reuse_daemon(
         serve_cmd.append("--auto-power-profile")
     if _prof.get("idle_power_profile"):
         serve_cmd.extend(["--idle-power-profile", str(_prof["idle_power_profile"])])
+    if _prof.get("mmproj"):
+        serve_cmd.extend(["--mmproj", str(_prof["mmproj"])])
     if api_key:
         serve_cmd.extend(["--api-key", api_key])
 

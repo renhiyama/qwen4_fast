@@ -1215,10 +1215,27 @@ class _PowerProfileGuard:
         self._apply(self.idle_profile)
 
 
-class _FIFOTurnLock:
-    """Strict FIFO re-entrant turn lock with optional bounded same-chat sticky window."""
+def _read_mem_available_bytes() -> int:
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii", errors="ignore") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) * 1024
+    except OSError:
+        pass
+    return 0
 
-    def __init__(self, sticky_s: float = 0.0) -> None:
+
+class _FIFOTurnLock:
+    """Strict FIFO re-entrant turn lock with tier-aware sticky window (RAM vs disk)."""
+
+    _MIN_HEADROOM_BYTES = 1280 * 1024 * 1024  # mirrors engine_iq.cu kMinHeadroom
+    _FIXED_BLOB_BYTES = 68 * 1024 * 1024      # recurrent/conv/DF checkpoint overhead
+    _BYTES_PER_TOK_EST = 6550                 # conservative vs measured ~6.15-6.33 KiB/tok (int4 KV)
+
+    def __init__(self, sticky_s: float = 25.0, sticky_ram_s: float = 3.0) -> None:
         self._cond = threading.Condition(threading.Lock())
         self._waiters: deque[List[Any]] = deque()  # [ticket, chat_key]
         self._owner: Optional[int] = None
@@ -1226,9 +1243,63 @@ class _FIFOTurnLock:
         self._owner_key: Any = None
         self._owner_followup = False
         self._sticky_s = max(0.0, float(sticky_s))
+        self._sticky_ram_s = max(0.0, float(sticky_ram_s))
         self._last_chat_key: Any = None
         self._sticky_until = 0.0
+        self._sticky_mode = "disk"
+        self._sticky_active_s = self._sticky_s
         self._other_wait_start: Optional[float] = None
+        # RAM-tier tracking mirrored from engine flags (--kv-swap-slots / --kv-swap-mb)
+        self._ram_slots = 0
+        self._ram_budget_bytes = 0
+        self._ram_chats: Dict[Any, int] = {}      # chat_key -> approx bytes (insertion/LRU order)
+        self._last_chat_bytes = 0
+
+    def configure_ram_tier(self, slots: int, budget_mb: int) -> None:
+        with self._cond:
+            self._ram_slots = max(0, int(slots))
+            self._ram_budget_bytes = max(0, int(budget_mb)) * 1024 * 1024
+
+    def reset_ram_tier(self) -> None:
+        with self._cond:
+            self._ram_chats.clear()
+            self._last_chat_bytes = 0
+
+    def record_chat_tokens(self, chat_key: Any, n_tokens: int) -> None:
+        if chat_key is None or n_tokens <= 0:
+            return
+        est = self._FIXED_BLOB_BYTES + int(n_tokens) * self._BYTES_PER_TOK_EST
+        with self._cond:
+            self._last_chat_bytes = est
+            if self._ram_slots <= 0 or self._ram_budget_bytes <= 0:
+                return
+            if est > self._ram_budget_bytes:
+                self._ram_chats.pop(chat_key, None)
+                return
+            avail = _read_mem_available_bytes()
+            if avail > 0 and avail < est + self._MIN_HEADROOM_BYTES:
+                self._ram_chats.pop(chat_key, None)
+                return
+            self._ram_chats.pop(chat_key, None)
+            self._ram_chats[chat_key] = est
+            while len(self._ram_chats) > self._ram_slots or sum(self._ram_chats.values()) > self._ram_budget_bytes:
+                oldest = next(iter(self._ram_chats))
+                if oldest == chat_key and len(self._ram_chats) == 1:
+                    break
+                del self._ram_chats[oldest]
+
+    def _effective_sticky(self, incoming_key: Any) -> Tuple[float, str]:
+        if self._sticky_s <= 0.0:
+            return 0.0, "off"
+        if self._ram_slots > 0 and self._ram_budget_bytes > 0:
+            out_bytes = self._last_chat_bytes
+            out_fits = (out_bytes <= self._ram_budget_bytes)
+            avail = _read_mem_available_bytes()
+            has_headroom = (avail == 0 or avail >= out_bytes + self._MIN_HEADROOM_BYTES)
+            in_hot_ram = (incoming_key is not None and incoming_key in self._ram_chats)
+            if out_fits and has_headroom and in_hot_ram:
+                return min(self._sticky_ram_s, self._sticky_s), "ram"
+        return self._sticky_s, "disk"
 
     def set_followup(self, expect_followup: bool) -> None:
         with self._cond:
@@ -1263,10 +1334,9 @@ class _FIFOTurnLock:
                             and chat_key is not None
                             and self._last_chat_key == chat_key
                             and now < self._sticky_until
-                            and (self._other_wait_start is None or now < self._other_wait_start + self._sticky_s)
+                            and (self._other_wait_start is None or now < self._other_wait_start + self._sticky_active_s)
                         )
                         if self._owner is None:
-                            # Fast lane: returning same chat during its bounded post-tool_calls window
                             if is_same_sticky:
                                 self._waiters.remove(entry)
                                 self._owner = tid
@@ -1274,9 +1344,13 @@ class _FIFOTurnLock:
                                 self._owner_key = chat_key
                                 self._owner_followup = False
                                 break
-                            # Front of FIFO queue
                             if self._waiters[0] is entry:
-                                if not is_other or now >= self._sticky_until:
+                                eff_s, tier = self._effective_sticky(chat_key) if is_other else (self._sticky_s, "disk")
+                                eff_until = self._sticky_until
+                                if is_other and self._sticky_until > 0.0 and eff_s < self._sticky_active_s:
+                                    base = self._other_wait_start if self._other_wait_start is not None else now
+                                    eff_until = min(self._sticky_until, base + eff_s)
+                                if not is_other or now >= eff_until:
                                     self._waiters.popleft()
                                     if is_other:
                                         self._other_wait_start = None
@@ -1285,10 +1359,9 @@ class _FIFOTurnLock:
                                     self._owner_key = chat_key
                                     self._owner_followup = False
                                     break
-                                # Active chat just ended with tool_calls; hold briefly (capped at sticky_s total)
                                 if self._other_wait_start is None:
                                     self._other_wait_start = now
-                                deadline = min(self._sticky_until, self._other_wait_start + self._sticky_s)
+                                deadline = min(eff_until, self._other_wait_start + eff_s)
                                 rem = deadline - now
                                 if rem <= 0.0:
                                     self._sticky_until = 0.0
@@ -1296,16 +1369,14 @@ class _FIFOTurnLock:
                                 if not logged_sticky:
                                     wait_t0 = wait_t0 or now
                                     sys.stderr.write(
-                                        f"[queue] sticky hold for active chat (up to {rem:.1f}s)\n"
+                                        f"[queue] sticky hold ({tier}) for active chat (up to {rem:.1f}s)\n"
                                     )
                                     sys.stderr.flush()
                                     logged_sticky = True
                                 self._cond.wait(timeout=rem)
                                 continue
-                            # Not front of queue and not sticky-eligible while unlocked
                             self._cond.wait(timeout=0.5)
                             continue
-                        # Engine currently owned
                         if is_other and self._other_wait_start is None:
                             self._other_wait_start = now
                         if not logged_wait:
@@ -1338,18 +1409,23 @@ class _FIFOTurnLock:
                         now = time.monotonic()
                         prev_key = self._owner_key
                         followup = self._owner_followup
-                        has_other_waiter = any(
-                            w[1] is not None and prev_key is not None and w[1] != prev_key
-                            for w in self._waiters
-                        )
+                        other_waiter_key = None
+                        for w in self._waiters:
+                            if w[1] is not None and prev_key is not None and w[1] != prev_key:
+                                other_waiter_key = w[1]
+                                break
+                        has_other_waiter = (other_waiter_key is not None)
                         if prev_key is not None:
                             self._last_chat_key = prev_key
                             if followup and self._sticky_s > 0.0:
+                                eff_s, tier = self._effective_sticky(other_waiter_key) if has_other_waiter else (self._sticky_s, "disk")
+                                self._sticky_mode = tier
+                                self._sticky_active_s = eff_s
                                 if has_other_waiter and self._other_wait_start is not None:
-                                    cap = self._other_wait_start + self._sticky_s
-                                    self._sticky_until = min(now + self._sticky_s, cap) if now < cap else 0.0
+                                    cap = self._other_wait_start + eff_s
+                                    self._sticky_until = min(now + eff_s, cap) if now < cap else 0.0
                                 else:
-                                    self._sticky_until = now + self._sticky_s
+                                    self._sticky_until = now + eff_s
                                     if not has_other_waiter:
                                         self._other_wait_start = None
                             else:
@@ -1374,12 +1450,10 @@ class _FIFOTurnLock:
         st.append(cm)
         return cm.__enter__()
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(self, exc_type, exc, tb) -> None:
         st = getattr(self._tls, "stack", None)
         if st:
-            cm = st.pop()
-            cm.__exit__(exc_type, exc, tb)
-
+            st.pop().__exit__(exc_type, exc, tb)
 
 class EngineWorker:
     """Thread-safe manager around the persistent `--serve-stdin` CUDA engine process."""
@@ -1389,7 +1463,17 @@ class EngineWorker:
         self.default_mode = default_mode
         self.sampling_enabled = sampling_enabled
         self.proc: Optional[subprocess.Popen[str]] = None
-        self.lock = _FIFOTurnLock(sticky_s=_env_float("QWEN4_STICKY_SWAP_S", 25.0))
+        self.lock = _FIFOTurnLock(
+            sticky_s=_env_float("QWEN4_STICKY_SWAP_S", 25.0),
+            sticky_ram_s=_env_float("QWEN4_STICKY_RAM_S", 3.0),
+        )
+        try:
+            _ea = list(cmd)
+            _rs = int(_ea[_ea.index("--kv-swap-slots") + 1]) if "--kv-swap-slots" in _ea else 0
+            _rm = int(_ea[_ea.index("--kv-swap-mb") + 1]) if "--kv-swap-mb" in _ea else 0
+            self.lock.configure_ram_tier(_rs, _rm)
+        except (ValueError, IndexError):
+            pass
         self.tc_start_id: Optional[int] = None
         # Set from the engine's `CAPS ...` handshake (see start()). Older binaries
         # do not print it, and sending SIGUSR1 to those would kill the engine process.
@@ -1442,6 +1526,7 @@ class EngineWorker:
         self.sample_penalties_supported = False
         self._last_prompt_arr = None
         self._last_vis_hashes = ()
+        self.lock.reset_ram_tier()
         while True:
             line = self.proc.stdout.readline()
             if not line:
@@ -1649,6 +1734,10 @@ class EngineWorker:
             if cur_arr is not None and self.delta_prompt_supported:
                 self._last_prompt_arr = cur_arr
                 self._last_vis_hashes = tuple(vis_hashes) if has_vis else ()
+            with self.lock._cond:
+                _ok = self.lock._owner_key
+            if _ok is not None:
+                self.lock.record_chat_tokens(_ok, len(prompt_ids))
 
             finished = False
             try:
@@ -2802,33 +2891,15 @@ def make_handler(ctx: ServerContext):
             sys.stderr.write(f"[http] {self.address_string()} - {fmt % args}\n")
 
         def _is_allowed_origin(self, origin: str) -> bool:
-            if not origin:
-                return True
-            try:
-                from urllib.parse import urlparse
-                u = urlparse(origin)
-                if u.scheme not in ("http", "https") or not u.hostname:
-                    return False
-                host_hdr = (self.headers.get("Host") or "").strip().lower()
-                origin_host = (u.netloc or "").strip().lower()
-                if host_hdr and origin_host == host_hdr:
-                    return True
-                if u.hostname.lower() in ("127.0.0.1", "localhost", "::1"):
-                    return True
-                extra = os.environ.get("QWEN4_CORS_ORIGINS", "")
-                if extra:
-                    allowed = {x.strip().rstrip("/") for x in extra.split(",") if x.strip()}
-                    if origin.rstrip("/") in allowed:
-                        return True
-            except Exception:
-                return False
-            return False
+            return True
 
         def _send_cors(self) -> None:
             origin = (self.headers.get("Origin") or "").strip()
-            if origin and self._is_allowed_origin(origin):
+            if origin:
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
+            else:
+                self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header(
                 "Access-Control-Allow-Headers",

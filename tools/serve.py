@@ -1766,6 +1766,8 @@ class EngineWorker:
                             "prefill_tps": float(parts[2]) if len(parts) > 2 else 0.0,
                             "decode_tps": float(parts[3]) if len(parts) > 3 else 0.0,
                             "avg_accept": float(parts[4]) if len(parts) > 4 else 1.0,
+                            "cached_tokens": int(parts[5]) if len(parts) > 5 else 0,
+                            "prefilled_tokens": int(parts[6]) if len(parts) > 6 else 0,
                         }
                         yield ("done", stats)
                         return
@@ -2053,6 +2055,8 @@ class ServerContext:
         self.vision_bin: Optional[str] = None
         self.vision_max_dim: int = 768
         self.vision_cache_dir: Optional[Path] = None
+        self._active_responses: Dict[str, threading.Event] = {}
+        self._active_responses_lock = threading.Lock()
         self.vision_enabled = False
         self._tls_vis = threading.local()
         self.track = track
@@ -2111,6 +2115,25 @@ class ServerContext:
         self.think_loop_note_ids: List[int] = []
         if thinking_loop_note:
             self.think_loop_note_ids = [int(x) for x in tokenizer.encode("\n\n" + thinking_loop_note, add_special_tokens=False)]
+
+    def register_response(self, resp_id: str) -> threading.Event:
+        ev = threading.Event()
+        with self._active_responses_lock:
+            self._active_responses[resp_id] = ev
+        return ev
+
+    def unregister_response(self, resp_id: str) -> None:
+        with self._active_responses_lock:
+            self._active_responses.pop(resp_id, None)
+
+    def cancel_response(self, resp_id: str) -> bool:
+        with self._active_responses_lock:
+            ev = self._active_responses.get(resp_id)
+        if ev is None:
+            return False
+        ev.set()
+        self.worker.request_cancel()
+        return True
 
     def begin_request(self) -> None:
         with self._stats_lock:
@@ -3158,6 +3181,18 @@ def make_handler(ctx: ServerContext):
             if path == "/api/show":
                 self._handle_show()
                 return
+            if (path.startswith("/v1/responses/") or path.startswith("/responses/")) and path.endswith("/cancel"):
+                if self._framing_reject("Invalid or unsupported request framing"):
+                    return
+                if not self._check_auth():
+                    return
+                parts = [seg for seg in path.split("/") if seg]
+                cancel_id = parts[-2] if len(parts) >= 3 and parts[-1] == "cancel" else ""
+                if cancel_id and ctx.cancel_response(cancel_id):
+                    self._send_json(200, {"id": cancel_id, "object": "response", "status": "cancelled"})
+                else:
+                    self._send_json(404, {"error": {"message": f"Active response '{cancel_id}' not found", "type": "invalid_request_error"}})
+                return
             if path not in (
                 "/v1/chat/completions", "/chat/completions",
                 "/v1/messages", "/messages",
@@ -3501,7 +3536,7 @@ def make_handler(ctx: ServerContext):
                 self._send_json(200, {
                     "id": msg_id, "type": "message", "role": "assistant", "model": model_name,
                     "content": blocks, "stop_reason": stop_reason, "stop_sequence": stop_filter_sync.matched,
-                    "usage": {"input_tokens": in_toks, "output_tokens": out_toks},
+                    "usage": {"input_tokens": in_toks, "output_tokens": out_toks, "cache_read_input_tokens": int(stats.get("cached_tokens", 0))},
                 })
                 sys.stderr.write(
                     f"[gen] anthropic-sync prompt={in_toks} comp={out_toks} "
@@ -3676,7 +3711,7 @@ def make_handler(ctx: ServerContext):
                 else:
                     stop_reason = "end_turn" if (hit_eos or out_toks < max_tokens) else "max_tokens"
                 if alive:
-                    self._send_sse_event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": stop_filter.matched}, "usage": {"output_tokens": out_toks}})
+                    self._send_sse_event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": stop_filter.matched}, "usage": {"output_tokens": out_toks, "cache_read_input_tokens": int(stats.get("cached_tokens", 0))}})
                     self._send_sse_event("message_stop", {"type": "message_stop"})
                 sys.stderr.write(
                     f"[gen] anthropic-stream prompt={in_toks} comp={out_toks} "
@@ -3852,7 +3887,10 @@ def make_handler(ctx: ServerContext):
                 self._send_json(200, {
                     "id": resp_id, "object": "response", "created_at": created, "status": "completed",
                     "model": model_name, "output": output_items, "output_text": out_text,
-                    "usage": {"input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks},
+                    "usage": {
+                        "input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks,
+                        "input_tokens_details": {"cached_tokens": int(stats.get("cached_tokens", 0))},
+                    },
                 })
                 sys.stderr.write(
                     f"[gen] responses-sync prompt={in_toks} comp={out_toks} "
@@ -3908,6 +3946,7 @@ def make_handler(ctx: ServerContext):
                     alive = self._send_sse_event("response.function_call_arguments.done", {"type": "response.function_call_arguments.done", "item_id": fc_item["id"], "output_index": out_idx, "arguments": fc_item["arguments"]})
                     alive = self._send_sse_event("response.output_item.done", {"type": "response.output_item.done", "output_index": out_idx, "item": fc_item})
 
+            cancel_ev = ctx.register_response(resp_id)
             ctx.begin_request()
             try:
                 for ev_type, payload in ctx.stream_reply(
@@ -3917,8 +3956,8 @@ def make_handler(ctx: ServerContext):
                 ):
                     if ev_type == "done":
                         stats = payload; break
-                    if not alive or self._peer_closed():
-                        # Client is gone: stop decoding instead of burning the rest of max_tokens.
+                    if cancel_ev.is_set() or not alive or self._peer_closed():
+                        # Client disconnected or called /cancel: stop decoding immediately.
                         break
                     for tid in payload:
                         if not alive:
@@ -3975,7 +4014,10 @@ def make_handler(ctx: ServerContext):
                         "response": {
                             "id": resp_id, "object": "response", "created_at": created, "status": "completed",
                             "model": model_name, "output": final_items, "output_text": acc_text,
-                            "usage": {"input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks},
+                            "usage": {
+                                "input_tokens": in_toks, "output_tokens": out_toks, "total_tokens": in_toks + out_toks,
+                                "input_tokens_details": {"cached_tokens": int(stats.get("cached_tokens", 0))},
+                            },
                         },
                     })
                 sys.stderr.write(
@@ -3988,7 +4030,8 @@ def make_handler(ctx: ServerContext):
                 if alive:
                     self._send_sse_event("error", {"type": "error", "error": {"message": str(e), "type": "server_error"}})
             finally:
-                ctx.end_request(in_toks, stats, finish_reason)
+                ctx.unregister_response(resp_id)
+                ctx.end_request(in_toks, stats, "cancelled" if cancel_ev.is_set() else finish_reason)
 
         def _send_sse(self, obj: Dict[str, Any]) -> bool:
             if self._peer_closed():
@@ -4225,6 +4268,8 @@ def make_handler(ctx: ServerContext):
                             "spec_avg_accept": round(float(stats.get("avg_accept", 1.0)), 2),
                             "prompt_tokens": prompt_tok_count,
                             "completion_tokens": comp_tokens,
+                            "cached_tokens": int(stats.get("cached_tokens", 0)),
+                            "prefilled_tokens": int(stats.get("prefilled_tokens", 0)),
                         },
                     }
                     if include_usage:
@@ -4232,6 +4277,9 @@ def make_handler(ctx: ServerContext):
                             "prompt_tokens": prompt_tok_count,
                             "completion_tokens": comp_tokens,
                             "total_tokens": prompt_tok_count + comp_tokens,
+                            "prompt_tokens_details": {
+                                "cached_tokens": int(stats.get("cached_tokens", 0)),
+                            },
                         }
                     self._send_sse(final_chunk)
                     try:
@@ -4380,6 +4428,9 @@ def make_handler(ctx: ServerContext):
                     "prompt_tokens": prompt_tok_count,
                     "completion_tokens": comp_tokens,
                     "total_tokens": prompt_tok_count + comp_tokens,
+                    "prompt_tokens_details": {
+                        "cached_tokens": int(stats.get("cached_tokens", 0)),
+                    },
                 },
                 "timings": {
                     "prefill_tokens_per_second": round(float(stats.get("prefill_tps", 0.0)), 2),
@@ -4387,6 +4438,8 @@ def make_handler(ctx: ServerContext):
                     "spec_avg_accept": round(float(stats.get("avg_accept", 1.0)), 2),
                     "prompt_tokens": prompt_tok_count,
                     "completion_tokens": comp_tokens,
+                    "cached_tokens": int(stats.get("cached_tokens", 0)),
+                    "prefilled_tokens": int(stats.get("prefilled_tokens", 0)),
                 },
             }
             self._send_json(200, resp)

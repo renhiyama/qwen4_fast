@@ -3478,8 +3478,12 @@ struct Qwen4IQEngine {
 #else
         const auto t0 = std::chrono::steady_clock::now();
         auto layer_fn = [this](int p) { return kv_swap_layer_bytes(p); };
+        constexpr size_t kSpillHeadroom = 1280ULL << 20;
         if (context_pool.ram_count() > 0) {
-            context_pool.spill_all_ram_to_disk(NUM_QSA_LAYERS, layer_fn);
+            const size_t av = ContextPool::avail_ram_bytes();
+            if (av == SIZE_MAX || av < kSpillHeadroom) {
+                context_pool.spill_all_ram_to_disk(NUM_QSA_LAYERS, layer_fn);
+            }
         }
 
         const int pos = slot.pos;
@@ -3621,7 +3625,13 @@ struct Qwen4IQEngine {
         return 0;
 #else
         auto layer_fn = [this](int p) { return kv_swap_layer_bytes(p); };
-        if (context_pool.ram_count() > 0) context_pool.spill_all_ram_to_disk(NUM_QSA_LAYERS, layer_fn, entry_idx);
+        constexpr size_t kRestoreHeadroom = 1280ULL << 20;
+        if (context_pool.ram_count() > 0) {
+            const size_t av = ContextPool::avail_ram_bytes();
+            if (av == SIZE_MAX || av < kRestoreHeadroom) {
+                context_pool.spill_all_ram_to_disk(NUM_QSA_LAYERS, layer_fn, entry_idx);
+            }
+        }
         ContextPool::Entry& e = context_pool.entries[entry_idx];
         if (!e.on_disk || e.disk_path.empty()) return 0;
         const auto t0 = std::chrono::steady_clock::now();
@@ -3752,7 +3762,11 @@ struct Qwen4IQEngine {
 #endif
             if (valid_ram || valid_disk) {
                 const int growth = pos - ex.resume_pos;
-                if (growth == 0) {
+                const size_t av_chk = ContextPool::avail_ram_bytes();
+                const bool can_promote_ram = valid_disk && !force_disk &&
+                    total_bytes <= context_pool.budget_bytes &&
+                    av_chk != SIZE_MAX && av_chk >= total_bytes + (1280ULL << 20);
+                if (growth == 0 && !can_promote_ram) {
                     ex.stamp = ++context_pool.clock_tick;
                     if (!quiet_skip) {
                         fprintf(stderr, "[kv-swap] out pos=%d mode=skip-dup(%s) size=%.1fMiB ram=%d disk=%d\n",
@@ -3763,7 +3777,7 @@ struct Qwen4IQEngine {
                     }
                     return;
                 }
-                if (growth > 0 && growth < kMinSwapGrowthTokens) {
+                if (growth > 0 && growth < kMinSwapGrowthTokens && !can_promote_ram) {
                     ex.stamp = ++context_pool.clock_tick;
                     if (!quiet_skip) {
                         fprintf(stderr, "[kv-swap] out pos=%d mode=skip-small(%s,prev=%d,+%dtok) ram=%d disk=%d\n",
@@ -3792,11 +3806,10 @@ struct Qwen4IQEngine {
 
         const size_t avail = ContextPool::avail_ram_bytes();
         constexpr size_t kMinHeadroom = 1280ULL << 20;
-        // Prefer disk whenever an existing disk chat can be appended cheaply, or
-        // when forced / tight RAM / over RAM budget.
+        // Prefer RAM whenever the snapshot fits in budget with headroom;
+        // spill to disk only when forced (shutdown/tight RAM) or over RAM budget.
         const bool prefer_disk = !context_pool.disk_dir.empty() &&
             (force_disk ||
-             append_idx >= 0 ||
              total_bytes > context_pool.budget_bytes ||
              avail == SIZE_MAX ||
              avail < total_bytes + kMinHeadroom);
@@ -3965,8 +3978,7 @@ struct Qwen4IQEngine {
             // one prefix-matches this prompt.
             int pool_idx = context_pool.enabled() ? context_pool.find_best(ids, vis_hp) : -1;
             if (context_pool.enabled()) {
-                const bool incoming_on_disk = (pool_idx >= 0 && context_pool.entries[pool_idx].on_disk);
-                swap_out_current_context(incoming_on_disk);
+                swap_out_current_context(false);
                 pool_idx = context_pool.find_best(ids, vis_hp);
             }
             if (pool_idx >= 0) {
@@ -4020,6 +4032,16 @@ struct Qwen4IQEngine {
         int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
         std::future<std::string> next_ple;
         for (int p = start_pos; p < N; p += pf_chunk) {
+#if defined(SIGUSR1)
+            if (q4_cancel_pending()) {
+                if (next_ple.valid()) (void)next_ple.get();
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                if (has_vis) free_vis_embs();
+                pf_last_prefilled = (uint64_t)(p - start_pos);
+                if (cur_pos > start_pos) prefix_cache.invalidate_after(start_pos);
+                return -1;
+            }
+#endif
             int B = std::min(pf_chunk, N - p);
             PoolGuard _pg_tail(cpu_pool, hybrid_offload && B <= 8);
             bool is_last = (p + B == N);
@@ -4137,6 +4159,7 @@ struct Qwen4IQEngine {
         double t0 = now_sec();
         int64_t tok = prefill(prompt_ids, &rng, use_sampling ? &tracker : nullptr);
         pf_sec = now_sec() - t0;
+        if (tok < 0) { dec_sec = 1e-9; return {}; }
         if (use_sampling) tracker.on_emit(tok);
 
         std::vector<int64_t> out;
@@ -4243,6 +4266,7 @@ struct Qwen4IQEngine {
         double t0 = now_sec();
         int64_t anchor = prefill(prompt_ids, &rng, use_sampling ? &tracker : nullptr);
         pf_sec = now_sec() - t0;
+        if (anchor < 0) { dec_sec = 1e-9; avg_accept = 1.0; return {}; }
         if (use_sampling) tracker.on_emit(anchor);
 
         std::vector<int64_t> hist = prompt_ids;
@@ -5210,7 +5234,8 @@ int main(int argc, char** argv) {
             // PR #8/#6: on a cache hit only the unreused suffix is freshly prefilled.
             double pf_tps = (pf_s > 0.0) ? ((double)eng.pf_last_prefilled / pf_s) : 0.0;
             double dec_tps = (out.size() > 1 && dec_s > 0.0) ? ((double)(out.size() - 1) / dec_s) : 0.0;
-            printf("DONE %zu %.1f %.1f %.3f\n", out.size(), pf_tps, dec_tps, avg_acc);
+            printf("DONE %zu %.1f %.1f %.3f %llu %llu\n", out.size(), pf_tps, dec_tps, avg_acc,
+                   (unsigned long long)eng.pf_last_reused, (unsigned long long)eng.pf_last_prefilled);
             fflush(stdout);
         }
         // Clean shutdown flush (QUIT / stdin EOF from `qwen4 stop` or restart_256k.sh)

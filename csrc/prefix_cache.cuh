@@ -95,6 +95,31 @@ static inline uint32_t crc32_i64_prefix(const int64_t* ids, size_t n) {
 // compress_ratio=4 and GDN Chunk-64 WY. All QSA KV for tokens [0..pos-1] stays
 // valid in-place in VRAM; only GDN/PLE/indexer/DFlash state is copied out.
 // ============================================================================
+static constexpr int64_t Q4_PC_IMAGE_PAD_TOKEN = 248056;
+
+static inline size_t pc_count_image_runs(const std::vector<int64_t>& ids, size_t upto) {
+    size_t lim = std::min(upto, ids.size());
+    size_t runs = 0;
+    for (size_t i = 0; i < lim; ++i) {
+        if (ids[i] == Q4_PC_IMAGE_PAD_TOKEN && (i == 0 || ids[i - 1] != Q4_PC_IMAGE_PAD_TOKEN)) {
+            ++runs;
+        }
+    }
+    return runs;
+}
+
+static inline bool pc_vis_hashes_match(
+    const std::vector<int64_t>& ids,
+    size_t upto,
+    const std::vector<uint64_t>& cached_vh,
+    const std::vector<uint64_t>* incoming_vh
+) {
+    size_t n = pc_count_image_runs(ids, upto);
+    if (n == 0) return true;
+    if (!incoming_vh || cached_vh.size() < n || incoming_vh->size() < n) return false;
+    return std::memcmp(cached_vh.data(), incoming_vh->data(), n * sizeof(uint64_t)) == 0;
+}
+
 template<
     typename GdnConvT = float,
     int GDN_CONV_D    = 8192,
@@ -115,6 +140,7 @@ struct HybridPrefixCacheT {
         int pos = 0; // token count captured (always > 0 and pos % 64 == 0 when valid)
         uint64_t stamp = 0;
         std::vector<int64_t> prefix_ids;
+        std::vector<uint64_t> vis_hashes;
         uint8_t* h_blob = nullptr;
         size_t blob_bytes = 0;
         bool has_df = false;
@@ -212,7 +238,7 @@ struct HybridPrefixCacheT {
 
     // Find the deepest slot whose prefix_ids exactly match new_ids, with
     // pos < new_ids.size() so at least 1 token remains for prefill.
-    int find_best_slot(const std::vector<int64_t>& new_ids, bool need_df = false) const {
+    int find_best_slot(const std::vector<int64_t>& new_ids, bool need_df = false, const std::vector<uint64_t>* incoming_vh = nullptr) const {
         if (!enabled || new_ids.size() <= 64) return -1;
         int best_idx = -1;
         int best_pos = 0;
@@ -221,7 +247,8 @@ struct HybridPrefixCacheT {
             if (s.pos <= 0 || (size_t)s.pos >= new_ids.size()) continue;
             if (need_df && !s.has_df) continue;
             if ((int)s.prefix_ids.size() != s.pos) continue;
-            if (std::memcmp(s.prefix_ids.data(), new_ids.data(), (size_t)s.pos * sizeof(int64_t)) == 0) {
+            if (std::memcmp(s.prefix_ids.data(), new_ids.data(), (size_t)s.pos * sizeof(int64_t)) == 0 &&
+                pc_vis_hashes_match(new_ids, (size_t)s.pos, s.vis_hashes, incoming_vh)) {
                 if (s.pos > best_pos) {
                     best_pos = s.pos;
                     best_idx = i;
@@ -260,7 +287,8 @@ struct HybridPrefixCacheT {
         __nv_bfloat16* const* d_df_k_cache,
         __nv_bfloat16* const* d_df_v_cache,
         bool has_dflash,
-        cudaStream_t stream
+        cudaStream_t stream,
+        const std::vector<uint64_t>* vis_hashes_ptr = nullptr
     ) {
         if (!enabled || pos <= 0 || (pos & 63) != 0) return;
         int idx = choose_victim_slot(pos);
@@ -269,6 +297,13 @@ struct HybridPrefixCacheT {
         s.stamp = ++clock_tick;
         s.has_df = has_dflash && (s.off_df_k > 0 || s.off_df_v > 0);
         s.prefix_ids.assign(tokens_ptr, tokens_ptr + pos);
+        if (vis_hashes_ptr && !vis_hashes_ptr->empty()) {
+            size_t n_runs = pc_count_image_runs(s.prefix_ids, (size_t)pos);
+            size_t take = std::min(n_runs, vis_hashes_ptr->size());
+            s.vis_hashes.assign(vis_hashes_ptr->begin(), vis_hashes_ptr->begin() + take);
+        } else {
+            s.vis_hashes.clear();
+        }
 
         for (int i = 0; i < 30; ++i) {
             CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_gdn_state + (size_t)i * GDN_STATE_BYTES,
@@ -439,6 +474,7 @@ struct HybridPrefixCacheT {
 struct ContextPool {
     struct Entry {
         std::vector<int64_t> tokens;   // full live token stream at swap-out
+        std::vector<uint64_t> vis_hashes;
         int resume_pos = 0;            // aligned checkpoint pos (KV bytes cover [0..resume_pos))
         int live_len = 0;
         uint64_t stamp = 0;
@@ -572,6 +608,8 @@ struct ContextPool {
         remove((dir + "/chunks.bin.tmp").c_str());
         remove((dir + "/meta.bin").c_str());
         remove((dir + "/meta.bin.tmp").c_str());
+        remove((dir + "/vis_hashes.bin").c_str());
+        remove((dir + "/vis_hashes.bin.tmp").c_str());
         rmdir(dir.c_str());
 #else
         (void)dir;
@@ -580,6 +618,29 @@ struct ContextPool {
 
     static std::string chunks_file(const std::string& dir) { return dir + "/chunks.bin"; }
     static std::string meta_file(const std::string& dir)   { return dir + "/meta.bin"; }
+    static std::string vhash_file(const std::string& dir)  { return dir + "/vis_hashes.bin"; }
+    static void write_vis_hashes_sidecar(const std::string& dir, const std::vector<uint64_t>& vh) {
+        if (dir.empty()) return;
+        if (vh.empty()) { remove(vhash_file(dir).c_str()); return; }
+        std::string tmp = vhash_file(dir) + ".tmp";
+        FILE* f = fopen(tmp.c_str(), "wb");
+        if (!f) return;
+        uint32_t cnt = (uint32_t)vh.size();
+        bool ok = fwrite(&cnt, 4, 1, f) == 1 && fwrite(vh.data(), sizeof(uint64_t), cnt, f) == cnt;
+        if (fclose(f) == 0 && ok) rename(tmp.c_str(), vhash_file(dir).c_str());
+        else remove(tmp.c_str());
+    }
+    static void read_vis_hashes_sidecar(const std::string& dir, std::vector<uint64_t>& out) {
+        out.clear();
+        FILE* f = fopen(vhash_file(dir).c_str(), "rb");
+        if (!f) return;
+        uint32_t cnt = 0;
+        if (fread(&cnt, 4, 1, f) == 1 && cnt > 0 && cnt <= 4096) {
+            out.resize(cnt);
+            if (fread(out.data(), sizeof(uint64_t), cnt, f) != cnt) out.clear();
+        }
+        fclose(f);
+    }
 
     static bool write_seg_header(FILE* f, uint32_t start_pos, uint32_t n_tok) {
         uint32_t magic = SEG_MAGIC;
@@ -829,6 +890,7 @@ struct ContextPool {
             e.disk_path = dir;
             e.chunks_bytes = chunks_bytes;
             e.disk_bytes = chunks_bytes + (size_t)mst.st_size;
+            read_vis_hashes_sidecar(dir, e.vis_hashes);
             if (e.stamp > max_stamp) max_stamp = e.stamp;
             entries.push_back(std::move(e));
         }
@@ -968,7 +1030,7 @@ struct ContextPool {
         return l;
     }
 
-    int find_best(const std::vector<int64_t>& ids) {
+    int find_best(const std::vector<int64_t>& ids, const std::vector<uint64_t>* incoming_vh = nullptr) {
         int best_idx = -1;
         int best_resume = 0;
         uint64_t best_stamp = 0;
@@ -976,6 +1038,7 @@ struct ContextPool {
             const Entry& e = entries[i];
             if (e.resume_pos <= 0 || (size_t)e.resume_pos >= ids.size()) continue;
             if (lcp_len(e.tokens, ids) < (size_t)e.resume_pos) continue;
+            if (!pc_vis_hashes_match(ids, (size_t)e.resume_pos, e.vis_hashes, incoming_vh)) continue;
             if (e.resume_pos > best_resume ||
                 (e.resume_pos == best_resume && e.stamp > best_stamp)) {
                 best_resume = e.resume_pos;

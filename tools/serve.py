@@ -62,7 +62,6 @@ TOK_THINK_END = 248069          # </think>
 DEFAULT_MODEL_ID = "qwen4-35b-a3b"
 GEN_MAX_BODY_BYTES = 64 * 1024 * 1024  # bound for generation-path JSON bodies (images/video base64 included)
 REASONING_EFFORTS = ("off", "low", "high", "xhigh")
-LEGACY_MODEL_ID = "Qwen4-35B-A3B"  # pre-existing public alias, served alongside ctx.model_id when distinct
 SHOW_MAX_BODY_BYTES = 64 * 1024  # bound for POST /api/show JSON bodies
 CONTEXT_MARGIN_TOKENS = 16      # Same headroom below --max-seq as the request paths and the engine keep
 # Thinking budget (--thinking-budget): what a reply keeps for its answer / tool call when thinking is cut short.
@@ -560,17 +559,72 @@ def _extract_image_source(part: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _load_image_bytes(url: str) -> bytes:
+    import base64
+    import urllib.request
+
+    if url.startswith("data:"):
+        comma = url.find(",")
+        if comma < 0:
+            raise ValueError("Malformed data URI for image")
+        return base64.b64decode(url[comma + 1 :])
+    if url.startswith("http://") or url.startswith("https://"):
+        req = urllib.request.Request(url, headers={"User-Agent": "qwen4_fast/1.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.read()
+    if url.startswith("file://"):
+        url = url[7:]
+    p = Path(url).expanduser()
+    if not p.is_file():
+        raise FileNotFoundError(f"Image file not found: {p}")
+    return p.read_bytes()
+
+
+def _prune_vision_cache(cache_dir: Path, max_files: int = 256, max_bytes: int = 256 * 1024 * 1024) -> None:
+    try:
+        entries = []
+        total = 0
+        for f in cache_dir.iterdir():
+            if not f.name.endswith(".q4ve") or not f.is_file():
+                continue
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            entries.append((st.st_mtime, st.st_size, f))
+            total += st.st_size
+        if len(entries) <= max_files and total <= max_bytes:
+            return
+        entries.sort(key=lambda x: x[0])
+        count = len(entries)
+        for _mt, sz, f in entries:
+            if count <= max_files and total <= max_bytes:
+                break
+            try:
+                f.unlink()
+                count -= 1
+                total -= sz
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def encode_images_on_demand_cpu(
     mmproj_path: str,
     vision_bin: str,
     messages: List[Dict[str, Any]],
     max_dim: int = 768,
-) -> Tuple[List[Dict[str, Any]], Optional[str], int]:
+    cache_dir: Optional[Path] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[str], int, Tuple[str, ...]]:
     """Replace image parts with <|vision_start|><|image_pad|>*N<|vision_end|> and encode via CPU helper.
 
-    Returns (updated_messages, tmp_bf16_path_or_None, total_vis_tokens).
-    The CPU helper mmaps mmproj, writes [N, 2048] BF16, and exits immediately (0 MiB resident).
+    Uses a content-addressed disk cache (.q4ve) when cache_dir is provided so repeated images
+    across turns / restarts skip PIL decode and qwen4_vision_cpu completely.
+    Returns (updated_messages, tmp_bf16_path_or_None, total_vis_tokens, img_hash64_tuple).
     """
+    import hashlib
+    import io
     import struct
     import tempfile
     from PIL import Image
@@ -582,9 +636,20 @@ def encode_images_on_demand_cpu(
             has_any = True
             break
     if not has_any:
-        return messages, None, 0
+        return messages, None, 0, ()
+
+    mm_sig = ""
+    if cache_dir is not None:
+        try:
+            mp = Path(mmproj_path)
+            st = mp.stat()
+            mm_sig = f"q4vis_v1|{mp.name}|{st.st_size}|{max_dim}|"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            cache_dir = None
 
     out_blobs: List[bytes] = []
+    img_hashes: List[str] = []
     total_tok = 0
     new_messages: List[Dict[str, Any]] = []
     for msg in messages:
@@ -601,52 +666,91 @@ def encode_images_on_demand_cpu(
             if not url:
                 new_parts.append(part)
                 continue
-            img = _decode_image_url_to_pil(url)
-            w, h = img.size
-            scale = min(1.0, float(max_dim) / max(w, h)) if max(w, h) > max_dim else 1.0
-            nw = max(64, int(round((w * scale) / 32.0)) * 32)
-            nh = max(64, int(round((h * scale) / 32.0)) * 32)
-            if (nw, nh) != (w, h):
-                img = img.resize((nw, nh), Image.BICUBIC)
-            n_tok = (nh // 32) * (nw // 32)
-            rgb = img.tobytes()
-            # Normalize RGB uint8 -> float32 CHW in [-1, 1] (mean=0.5, std=0.5)
-            lut = [(i / 255.0 - 0.5) * 2.0 for i in range(256)]
-            ch_r = [lut[b] for b in rgb[0::3]]
-            ch_g = [lut[b] for b in rgb[1::3]]
-            ch_b = [lut[b] for b in rgb[2::3]]
-            fd_in, in_path = tempfile.mkstemp(prefix="q4vis_in_", suffix=".bin")
-            fd_out, out_path = tempfile.mkstemp(prefix="q4vis_out_", suffix=".bin")
-            os.close(fd_in)
-            os.close(fd_out)
-            try:
-                with open(in_path, "wb") as fin:
-                    fin.write(struct.pack(f"<{len(ch_r)}f", *ch_r))
-                    fin.write(struct.pack(f"<{len(ch_g)}f", *ch_g))
-                    fin.write(struct.pack(f"<{len(ch_b)}f", *ch_b))
-                t0 = time.monotonic()
-                proc = subprocess.run(
-                    [vision_bin, mmproj_path, in_path, str(nh), str(nw), out_path],
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                )
-                if proc.returncode != 0:
-                    raise RuntimeError(f"Vision encoder failed (rc={proc.returncode}): {proc.stderr.strip()}")
-                blob = Path(out_path).read_bytes()
-                want = n_tok * 2048 * 2
-                if len(blob) != want:
-                    raise RuntimeError(f"Vision embedding size mismatch: got={len(blob)} want={want}")
-                sys.stderr.write(f"[vision] encoded {w}x{h} -> {nw}x{nh} ({n_tok} tok) on CPU in {time.monotonic()-t0:.2f}s\n")
-                sys.stderr.flush()
-                out_blobs.append(blob)
-                total_tok += n_tok
-            finally:
-                for tp in (in_path, out_path):
-                    try:
-                        os.unlink(tp)
-                    except OSError:
-                        pass
+            raw_bytes = _load_image_bytes(url)
+            full_key = hashlib.sha256(mm_sig.encode("utf-8") + raw_bytes).hexdigest()
+            h64 = full_key[:16]
+            cache_file = (cache_dir / f"{full_key}.q4ve") if cache_dir is not None else None
+            hit = False
+            n_tok = 0
+            nw = 0
+            nh = 0
+            blob = b""
+            if cache_file is not None and cache_file.is_file():
+                try:
+                    data = cache_file.read_bytes()
+                    if len(data) > 12:
+                        c_ntok, c_nw, c_nh = struct.unpack_from("<III", data, 0)
+                        want = c_ntok * 2048 * 2
+                        if c_ntok > 0 and len(data) == 12 + want:
+                            n_tok, nw, nh = c_ntok, c_nw, c_nh
+                            blob = data[12:]
+                            try:
+                                os.utime(cache_file, None)
+                            except OSError:
+                                pass
+                            hit = True
+                            sys.stderr.write(f"[vision] cache hit {h64} {nw}x{nh} ({n_tok} tok)\n")
+                            sys.stderr.flush()
+                except OSError:
+                    hit = False
+            if not hit:
+                img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+                w, h = img.size
+                scale = min(1.0, float(max_dim) / max(w, h)) if max(w, h) > max_dim else 1.0
+                nw = max(64, int(round((w * scale) / 32.0)) * 32)
+                nh = max(64, int(round((h * scale) / 32.0)) * 32)
+                if (nw, nh) != (w, h):
+                    img = img.resize((nw, nh), Image.BICUBIC)
+                n_tok = (nh // 32) * (nw // 32)
+                rgb = img.tobytes()
+                lut = [(i / 255.0 - 0.5) * 2.0 for i in range(256)]
+                ch_r = [lut[b] for b in rgb[0::3]]
+                ch_g = [lut[b] for b in rgb[1::3]]
+                ch_b = [lut[b] for b in rgb[2::3]]
+                fd_in, in_path = tempfile.mkstemp(prefix="q4vis_in_", suffix=".bin")
+                fd_out, out_path = tempfile.mkstemp(prefix="q4vis_out_", suffix=".bin")
+                os.close(fd_in)
+                os.close(fd_out)
+                try:
+                    with open(in_path, "wb") as fin:
+                        fin.write(struct.pack(f"<{len(ch_r)}f", *ch_r))
+                        fin.write(struct.pack(f"<{len(ch_g)}f", *ch_g))
+                        fin.write(struct.pack(f"<{len(ch_b)}f", *ch_b))
+                    t0 = time.monotonic()
+                    proc = subprocess.run(
+                        [vision_bin, mmproj_path, in_path, str(nh), str(nw), out_path],
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                    if proc.returncode != 0:
+                        raise RuntimeError(f"Vision encoder failed (rc={proc.returncode}): {proc.stderr.strip()}")
+                    blob = Path(out_path).read_bytes()
+                    want = n_tok * 2048 * 2
+                    if len(blob) != want:
+                        raise RuntimeError(f"Vision embedding size mismatch: got={len(blob)} want={want}")
+                    sys.stderr.write(f"[vision] encoded {h64} {w}x{h} -> {nw}x{nh} ({n_tok} tok) on CPU in {time.monotonic()-t0:.2f}s\n")
+                    sys.stderr.flush()
+                    if cache_file is not None:
+                        tmp_cf = cache_dir / f"{full_key}.q4ve.tmp.{os.getpid()}"
+                        try:
+                            tmp_cf.write_bytes(struct.pack("<III", n_tok, nw, nh) + blob)
+                            os.replace(tmp_cf, cache_file)
+                            _prune_vision_cache(cache_dir)
+                        except OSError:
+                            try:
+                                tmp_cf.unlink()
+                            except OSError:
+                                pass
+                finally:
+                    for tp in (in_path, out_path):
+                        try:
+                            os.unlink(tp)
+                        except OSError:
+                            pass
+            out_blobs.append(blob)
+            img_hashes.append(h64)
+            total_tok += n_tok
             placeholder = "<|vision_start|>" + ("<|image_pad|>" * n_tok) + "<|vision_end|>"
             new_parts.append({"type": "text", "text": placeholder})
         nm = dict(msg)
@@ -654,14 +758,13 @@ def encode_images_on_demand_cpu(
         new_messages.append(nm)
 
     if total_tok == 0:
-        return new_messages, None, 0
+        return new_messages, None, 0, ()
     fd_comb, comb_path = tempfile.mkstemp(prefix="q4vis_emb_", suffix=".bin")
     os.close(fd_comb)
     with open(comb_path, "wb") as fc:
         for b in out_blobs:
             fc.write(b)
-    return new_messages, comb_path, total_tok
-
+    return new_messages, comb_path, total_tok, tuple(img_hashes)
 
 def normalize_messages_for_qwen4(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Normalize OpenAI/OpenCode messages so Qwen4's chat_template.jinja never trips on parts or tool args."""
@@ -1294,6 +1397,7 @@ class EngineWorker:
         self.delta_prompt_supported = False
         self.sample_penalties_supported = False
         self._last_prompt_arr: Optional[array.array] = None
+        self._last_vis_hashes: Tuple[str, ...] = ()
         self.start()
 
     def start(self) -> None:
@@ -1337,6 +1441,7 @@ class EngineWorker:
         self.delta_prompt_supported = False
         self.sample_penalties_supported = False
         self._last_prompt_arr = None
+        self._last_vis_hashes = ()
         while True:
             line = self.proc.stdout.readline()
             if not line:
@@ -1454,6 +1559,7 @@ class EngineWorker:
         min_p: float = 0.0,
         vis_embs_path: Optional[str] = None,
         vis_embs_count: int = 0,
+        vis_hashes: Tuple[str, ...] = (),
     ) -> Iterable[Tuple[str, Any]]:
         """
         Yield ('tokens', [id, ...]) as each speculative verify step completes,
@@ -1484,7 +1590,8 @@ class EngineWorker:
                 )
             )
             has_vis = bool(vis_embs_path and vis_embs_count > 0)
-            if (not has_vis) and self.delta_prompt_supported and prompt_ids:
+            vis_delta_ok = (not has_vis and not self._last_vis_hashes) or (has_vis and tuple(vis_hashes) == self._last_vis_hashes)
+            if vis_delta_ok and self.delta_prompt_supported and prompt_ids:
                 cur_arr = _prompt_to_i64_array(prompt_ids)
                 if self._last_prompt_arr is not None and len(self._last_prompt_arr) >= 64:
                     lcp, crc = _lcp_and_crc32(self._last_prompt_arr, cur_arr)
@@ -1531,16 +1638,17 @@ class EngineWorker:
 
             if has_vis:
                 assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
-                self.proc.stdin.write(f"VIS_EMBS {vis_embs_count} {vis_embs_path}\n")
+                h_csv = ",".join(vis_hashes) if vis_hashes else ""
+                vcmd = f"VIS_EMBS {vis_embs_count} {vis_embs_path} {h_csv}\n" if h_csv else f"VIS_EMBS {vis_embs_count} {vis_embs_path}\n"
+                self.proc.stdin.write(vcmd)
                 self.proc.stdin.flush()
                 vres = self.proc.stdout.readline().strip()
                 if vres != "OK":
                     raise RuntimeError(f"VIS_EMBS failed: {vres!r}")
             _send(req_line)
-            if has_vis:
-                self._last_prompt_arr = None
-            elif cur_arr is not None and self.delta_prompt_supported:
+            if cur_arr is not None and self.delta_prompt_supported:
                 self._last_prompt_arr = cur_arr
+                self._last_vis_hashes = tuple(vis_hashes) if has_vis else ()
 
             finished = False
             try:
@@ -1855,6 +1963,7 @@ class ServerContext:
         self.mmproj_path: Optional[str] = None
         self.vision_bin: Optional[str] = None
         self.vision_max_dim: int = 768
+        self.vision_cache_dir: Optional[Path] = None
         self.vision_enabled = False
         self._tls_vis = threading.local()
         self.track = track
@@ -2097,8 +2206,10 @@ class ServerContext:
         )
         vis_path = getattr(self._tls_vis, "path", None)
         vis_count = int(getattr(self._tls_vis, "count", 0) or 0)
+        vis_hashes = tuple(getattr(self._tls_vis, "hashes", ()) or ())
         self._tls_vis.path = None
         self._tls_vis.count = 0
+        self._tls_vis.hashes = ()
         if think_budget is None and not use_loop_guard and not use_answer_reserve:
             def _wrap_vis(gen, vp):
                 try:
@@ -2112,14 +2223,14 @@ class ServerContext:
             g = self.worker.stream_tokens(
                 prompt_ids, max_tokens, self.stop_ids,
                 mode=mode, temperature=temperature, top_p=top_p, top_k=top_k, seed=seed,
-                vis_embs_path=vis_path, vis_embs_count=vis_count,
+                vis_embs_path=vis_path, vis_embs_count=vis_count, vis_hashes=vis_hashes,
                 **pen_kw,
             )
             return _wrap_vis(g, vis_path) if vis_path else g
         return self._stream_reply_budgeted(
             prompt_ids, max_tokens, think_budget, mode, temperature, top_p, top_k, seed,
             pen_kw=pen_kw, loop_guard=use_loop_guard, answer_reserve=use_answer_reserve,
-            vis_embs_path=vis_path, vis_embs_count=vis_count,
+            vis_embs_path=vis_path, vis_embs_count=vis_count, vis_hashes=vis_hashes,
         )
 
     def _stream_reply_budgeted(
@@ -2137,6 +2248,7 @@ class ServerContext:
         answer_reserve: bool = False,
         vis_embs_path: Optional[str] = None,
         vis_embs_count: int = 0,
+        vis_hashes: Tuple[str, ...] = (),
     ) -> Iterable[Tuple[str, Any]]:
         """
         Generate at most `budget` tokens first (or watch for repeating loops inside `<think>` when
@@ -2187,7 +2299,7 @@ class ServerContext:
                     gen = self.worker.stream_tokens(
                         prompt_ids + written if written else prompt_ids, max_new, self.stop_ids,
                         mode=mode, temperature=temp, top_p=top_p, top_k=top_k, seed=seed,
-                        vis_embs_path=vis_embs_path, vis_embs_count=vis_embs_count,
+                        vis_embs_path=vis_embs_path, vis_embs_count=vis_embs_count, vis_hashes=vis_hashes,
                         **extra_pen,
                     )
                     try:
@@ -2279,12 +2391,16 @@ class ServerContext:
                 pass
         self._tls_vis.path = None
         self._tls_vis.count = 0
+        self._tls_vis.hashes = ()
         if self.vision_enabled and self.mmproj_path and self.vision_bin:
-            messages, _vp, _vc = encode_images_on_demand_cpu(
-                self.mmproj_path, self.vision_bin, messages, max_dim=self.vision_max_dim
+            messages, _vp, _vc, _vh = encode_images_on_demand_cpu(
+                self.mmproj_path, self.vision_bin, messages,
+                max_dim=self.vision_max_dim,
+                cache_dir=getattr(self, "vision_cache_dir", None),
             )
             self._tls_vis.path = _vp
             self._tls_vis.count = _vc
+            self._tls_vis.hashes = _vh
         norm_msgs = normalize_messages_for_qwen4(messages)
         ctk = body.get("chat_template_kwargs") or {}
         if not isinstance(ctk, dict):
@@ -2663,7 +2779,7 @@ def is_loopback_ip(value: str) -> bool:
 
 
 def make_handler(ctx: ServerContext):
-    model_ids = tuple(dict.fromkeys((ctx.model_id, LEGACY_MODEL_ID)))
+    model_ids = (ctx.model_id,)
 
     def _extra_reply_kw(body: Dict[str, Any], starts_in_think: bool) -> Dict[str, Any]:
         kw: Dict[str, Any] = {}
@@ -4441,8 +4557,9 @@ def main() -> None:
             ctx.mmproj_path = str(mp)
             ctx.vision_bin = str(vb)
             ctx.vision_max_dim = max(64, int(args.vision_max_dim))
+            ctx.vision_cache_dir = Path(args.models_dir).expanduser().parent / "vision_cache"
             ctx.vision_enabled = True
-            print(f"[vision] on-demand CPU vision ON (mmproj={mp.name}, max_dim={ctx.vision_max_dim}, 0 MiB VRAM/RAM idle)")
+            print(f"[vision] on-demand CPU vision ON (mmproj={mp.name}, max_dim={ctx.vision_max_dim}, cache={ctx.vision_cache_dir}, 0 MiB VRAM/RAM idle)")
         else:
             print(f"[vision] WARNING: --mmproj requested but missing file(s): mmproj={mp.is_file()} bin={vb.is_file()}")
     if args.auto_power_profile or os.environ.get("QWEN4_AUTO_POWER_PROFILE") == "1":

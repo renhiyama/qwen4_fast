@@ -626,11 +626,13 @@ struct Qwen4IQEngine {
     int*     d_vis_tok_map    = nullptr;
     int      vis_embs_count   = 0;
     bool     vis_chunk_active = false;
+    std::vector<uint64_t> cur_vis_hashes;
     void free_vis_embs() {
         if (d_vis_embs)    { cudaFree(d_vis_embs);    d_vis_embs = nullptr; }
         if (d_vis_tok_map) { cudaFree(d_vis_tok_map); d_vis_tok_map = nullptr; }
         vis_embs_count   = 0;
         vis_chunk_active = false;
+        cur_vis_hashes.clear();
     }
     int64_t* d_out_ids    = nullptr; // [max_verify_T]
     // Exact Qwen4 top-k / top-p / temp sampling buffers (allocated only when enable_sampling==true)
@@ -3570,12 +3572,14 @@ struct Qwen4IQEngine {
             ? context_pool.entries[append_idx]
             : context_pool.obtain(slot.prefix_ids, NUM_QSA_LAYERS, layer_fn, /*for_disk=*/true);
         e.tokens = slot.prefix_ids;
+        e.vis_hashes = slot.vis_hashes;
         e.resume_pos = pos;
         e.live_len = pos;
         e.has_df = slot.has_df;
         e.blob_bytes = blob_bytes;
         e.stamp = stamp;
         e.disk_path = dir;
+        ContextPool::write_vis_hashes_sidecar(dir, e.vis_hashes);
         e.chunks_bytes = new_chunks_bytes;
         e.disk_bytes = new_chunks_bytes + ContextPool::DISK_META_HEADER_BYTES +
                        token_count * sizeof(int64_t) + blob_bytes;
@@ -3818,6 +3822,7 @@ struct Qwen4IQEngine {
         const auto t0 = std::chrono::steady_clock::now();
         ContextPool::Entry& e = context_pool.obtain(slot.prefix_ids, NUM_QSA_LAYERS, layer_fn);
         e.tokens = slot.prefix_ids;
+        e.vis_hashes = slot.vis_hashes;
         e.resume_pos = pos;
         e.live_len = pos;
         e.has_df = slot.has_df;
@@ -3925,14 +3930,10 @@ struct Qwen4IQEngine {
         // PR #8/#6 (opt-in): resume from the deepest checkpoint still resident in KV.
         // A hit also needs to restore the DFlash anchor and reset the tree state.
         const bool has_vis = (vis_embs_count > 0 && d_vis_embs != nullptr);
+        const std::vector<uint64_t>* vis_hp = (has_vis && !cur_vis_hashes.empty()) ? &cur_vis_hashes : nullptr;
         int start_pos = 0;
-        int slot_idx = has_vis ? -1 : prefix_cache.find_best_slot(ids);
-        if (has_vis) {
-            if (context_pool.enabled()) {
-                swap_out_current_context(false);
-            }
-            reset_state();
-        } else if (slot_idx >= 0) {
+        int slot_idx = prefix_cache.find_best_slot(ids, false, vis_hp);
+        if (slot_idx >= 0) {
             if (adapt_dma_pending) {  // adaptive-DMA safety: never restore over in-flight swaps
                 CUDA_CHECK(cudaStreamSynchronize(stream_copy));
                 adapt_dma_pending = false;
@@ -3962,11 +3963,11 @@ struct Qwen4IQEngine {
             // reset destroys it (an interleaved aux/title request must
             // not lose a long chat), then resume a pooled context if
             // one prefix-matches this prompt.
-            int pool_idx = context_pool.enabled() ? context_pool.find_best(ids) : -1;
+            int pool_idx = context_pool.enabled() ? context_pool.find_best(ids, vis_hp) : -1;
             if (context_pool.enabled()) {
                 const bool incoming_on_disk = (pool_idx >= 0 && context_pool.entries[pool_idx].on_disk);
                 swap_out_current_context(incoming_on_disk);
-                pool_idx = context_pool.find_best(ids);
+                pool_idx = context_pool.find_best(ids, vis_hp);
             }
             if (pool_idx >= 0) {
                 if (adapt_dma_pending) {
@@ -4008,10 +4009,15 @@ struct Qwen4IQEngine {
         }
         // PR #8/#6: checkpoint at the last boundary this loop reaches anyway, so chunk boundaries stay
         // identical with cache on/off and on resume; DFlash window is anchored to it for independence from N.
-        int ckpt_target = (!has_vis && prefix_cache.enabled) ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
+        int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
         int vis_cursor = 0;
+        if (has_vis && start_pos > 0) {
+            for (int i = 0; i < start_pos; ++i) {
+                if (ids[i] == Q4_IMAGE_PAD_TOKEN) ++vis_cursor;
+            }
+        }
         std::vector<int> vis_chunk_map;
-        int df_win_start = std::max(0, ((!has_vis && prefix_cache.enabled) ? ckpt_target : N) - DF_SLIDING_WIN);
+        int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
         std::future<std::string> next_ple;
         for (int p = start_pos; p < N; p += pf_chunk) {
             int B = std::min(pf_chunk, N - p);
@@ -4093,7 +4099,7 @@ struct Qwen4IQEngine {
             if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
                 prefix_cache.save_checkpoint(
                     cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
-                    d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+                    d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream, vis_hp);
             }
         }
         if (has_vis) {
@@ -5019,13 +5025,30 @@ int main(int argc, char** argv) {
                     fflush(stdout);
                     continue;
                 }
-                while (p < end && (*p == ' ' || *p == '\t')) ++p;
-                std::string vpath(p, (size_t)(end - p));
+                auto vpath_t = next_tok();
+                std::string vpath(vpath_t.first, vpath_t.second);
                 if (vpath.empty()) {
                     eng.free_vis_embs();
                     printf("ERR bad_vis_path\n");
                     fflush(stdout);
                     continue;
+                }
+                std::vector<uint64_t> parsed_vh;
+                auto vh_t = next_tok();
+                if (vh_t.second > 0) {
+                    const char* hp = vh_t.first;
+                    const char* hend = vh_t.first + vh_t.second;
+                    while (hp < hend) {
+                        const char* comma = hp;
+                        while (comma < hend && *comma != ',') ++comma;
+                        if (comma > hp) {
+                            std::string hs(hp, (size_t)(comma - hp));
+                            char* ep = nullptr;
+                            uint64_t hv = std::strtoull(hs.c_str(), &ep, 16);
+                            if (ep == hs.c_str() + hs.size()) parsed_vh.push_back(hv);
+                        }
+                        hp = (comma < hend) ? (comma + 1) : hend;
+                    }
                 }
                 const size_t nbytes = (size_t)n_vis * HIDDEN_SIZE * sizeof(__nv_bfloat16);
                 std::vector<uint8_t> hbuf(nbytes);
@@ -5042,6 +5065,7 @@ int main(int argc, char** argv) {
                 CUDA_CHECK(cudaMalloc(&eng.d_vis_embs, nbytes));
                 CUDA_CHECK(cudaMemcpy(eng.d_vis_embs, hbuf.data(), nbytes, cudaMemcpyHostToDevice));
                 eng.vis_embs_count = n_vis;
+                eng.cur_vis_hashes = std::move(parsed_vh);
                 printf("OK\n");
                 fflush(stdout);
                 continue;
@@ -5142,6 +5166,7 @@ int main(int argc, char** argv) {
                 req_prompt = q4iq::parse_i64_csv_fast(ids_t.first, ids_t.second);
             }
             if (req_prompt.empty()) {
+                eng.free_vis_embs();
                 printf("ERR empty_prompt\n");
                 fflush(stdout);
                 continue;
@@ -5149,6 +5174,7 @@ int main(int argc, char** argv) {
             last_prompt_ids = req_prompt;
             int avail = eng.max_seq - (int)req_prompt.size() - 16;
             if (avail < 1) {
+                eng.free_vis_embs();
                 printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), eng.max_seq);
                 fflush(stdout);
                 continue;

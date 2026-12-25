@@ -1119,6 +1119,26 @@ def _chat_prefix_key(prompt_ids: List[int]) -> Optional[Tuple[int, int]]:
     return (n, zlib.crc32(arr) & 0xFFFFFFFF)
 
 
+def _message_chat_key(messages: List[Dict[str, Any]], body: Dict[str, Any]) -> Optional[str]:
+    """Enterprise-style session key: explicit prompt_cache_key, else first non-system user message."""
+    import hashlib
+    if isinstance(body, dict) and body.get("prompt_cache_key"):
+        return "k:" + hashlib.sha256(str(body["prompt_cache_key"]).encode("utf-8", "ignore")).hexdigest()[:16]
+    h = hashlib.sha256()
+    found = False
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "").lower()
+        if role in ("system", "developer"):
+            continue
+        h.update(json.dumps(m, sort_keys=True, ensure_ascii=False).encode("utf-8", "ignore"))
+        found = True
+        if role == "user":
+            break
+    return ("m:" + h.hexdigest()[:16]) if found else None
+
+
 class _PowerProfileGuard:
     """Async ref-counted CPU power-profile hook (performance during active requests, idle profile otherwise)."""
 
@@ -1645,6 +1665,7 @@ class EngineWorker:
         vis_embs_path: Optional[str] = None,
         vis_embs_count: int = 0,
         vis_hashes: Tuple[str, ...] = (),
+        chat_key_override: Any = None,
     ) -> Iterable[Tuple[str, Any]]:
         """
         Yield ('tokens', [id, ...]) as each speculative verify step completes,
@@ -1654,7 +1675,7 @@ class EngineWorker:
         stops_csv = ",".join(str(x) for x in stop_ids) if stop_ids else "-"
         eff_seed = int(seed) if seed is not None else (int.from_bytes(os.urandom(8), "little") & ((1 << 63) - 1))
 
-        chat_key = _chat_prefix_key(prompt_ids)
+        chat_key = chat_key_override if chat_key_override is not None else _chat_prefix_key(prompt_ids)
         saw_tc = False
         with self.lock.turn(chat_key):
             if self.proc is None or self.proc.poll() is not None:
@@ -2319,9 +2340,11 @@ class ServerContext:
         vis_path = getattr(self._tls_vis, "path", None)
         vis_count = int(getattr(self._tls_vis, "count", 0) or 0)
         vis_hashes = tuple(getattr(self._tls_vis, "hashes", ()) or ())
+        chat_key_ov = getattr(self._tls_vis, "chat_key", None)
         self._tls_vis.path = None
         self._tls_vis.count = 0
         self._tls_vis.hashes = ()
+        self._tls_vis.chat_key = None
         if think_budget is None and not use_loop_guard and not use_answer_reserve:
             def _wrap_vis(gen, vp):
                 try:
@@ -2336,6 +2359,7 @@ class ServerContext:
                 prompt_ids, max_tokens, self.stop_ids,
                 mode=mode, temperature=temperature, top_p=top_p, top_k=top_k, seed=seed,
                 vis_embs_path=vis_path, vis_embs_count=vis_count, vis_hashes=vis_hashes,
+                chat_key_override=chat_key_ov,
                 **pen_kw,
             )
             return _wrap_vis(g, vis_path) if vis_path else g
@@ -2343,6 +2367,7 @@ class ServerContext:
             prompt_ids, max_tokens, think_budget, mode, temperature, top_p, top_k, seed,
             pen_kw=pen_kw, loop_guard=use_loop_guard, answer_reserve=use_answer_reserve,
             vis_embs_path=vis_path, vis_embs_count=vis_count, vis_hashes=vis_hashes,
+            chat_key_override=chat_key_ov,
         )
 
     def _stream_reply_budgeted(
@@ -2361,6 +2386,7 @@ class ServerContext:
         vis_embs_path: Optional[str] = None,
         vis_embs_count: int = 0,
         vis_hashes: Tuple[str, ...] = (),
+        chat_key_override: Any = None,
     ) -> Iterable[Tuple[str, Any]]:
         """
         Generate at most `budget` tokens first (or watch for repeating loops inside `<think>` when
@@ -2398,7 +2424,7 @@ class ServerContext:
         extra_pen = pen_kw or {}
         turn_lock = getattr(self.worker, "lock", None)
         turn_cm = (
-            turn_lock.turn(_chat_prefix_key(prompt_ids))
+            turn_lock.turn(chat_key_override if chat_key_override is not None else _chat_prefix_key(prompt_ids))
             if (turn_lock is not None and hasattr(turn_lock, "turn"))
             else (turn_lock if turn_lock is not None else contextlib.nullcontext())
         )
@@ -2412,6 +2438,7 @@ class ServerContext:
                         prompt_ids + written if written else prompt_ids, max_new, self.stop_ids,
                         mode=mode, temperature=temp, top_p=top_p, top_k=top_k, seed=seed,
                         vis_embs_path=vis_embs_path, vis_embs_count=vis_embs_count, vis_hashes=vis_hashes,
+                        chat_key_override=chat_key_override,
                         **extra_pen,
                     )
                     try:
@@ -2504,6 +2531,7 @@ class ServerContext:
         self._tls_vis.path = None
         self._tls_vis.count = 0
         self._tls_vis.hashes = ()
+        self._tls_vis.chat_key = _message_chat_key(messages, body)
         if self.vision_enabled and self.mmproj_path and self.vision_bin:
             messages, _vp, _vc, _vh = encode_images_on_demand_cpu(
                 self.mmproj_path, self.vision_bin, messages,

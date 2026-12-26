@@ -3946,6 +3946,15 @@ struct Qwen4IQEngine {
         const std::vector<uint64_t>* vis_hp = (has_vis && !cur_vis_hashes.empty()) ? &cur_vis_hashes : nullptr;
         int start_pos = 0;
         int slot_idx = prefix_cache.find_best_slot(ids, false, vis_hp);
+        if (slot_idx >= 0 && context_pool.enabled()) {
+            const int slot_pos = prefix_cache.slots[slot_idx].pos;
+            const int best_pool = context_pool.find_best(ids, vis_hp);
+            if (best_pool >= 0 && context_pool.entries[best_pool].resume_pos > slot_pos) {
+                // Prefer the longer RAM/disk ContextPool snapshot over a shorter shared
+                // VRAM prefix_cache checkpoint (e.g. 16K system prompt vs 185K pooled chat).
+                slot_idx = -1;
+            }
+        }
         if (slot_idx >= 0) {
             if (adapt_dma_pending) {  // adaptive-DMA safety: never restore over in-flight swaps
                 CUDA_CHECK(cudaStreamSynchronize(stream_copy));

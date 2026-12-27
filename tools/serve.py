@@ -610,12 +610,93 @@ def _prune_vision_cache(cache_dir: Path, max_files: int = 256, max_bytes: int = 
         pass
 
 
+
+class _VisionGpuWorker:
+    """Persistent stdin/stdout GPU vision encoder daemon (qwen4_vision_gpu --serve-stdin)."""
+
+    def __init__(self, vision_bin: str, mmproj_path: str) -> None:
+        self.vision_bin = vision_bin
+        self.mmproj_path = mmproj_path
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._start_locked()
+
+    def _start_locked(self) -> None:
+        self._close_locked()
+        proc = subprocess.Popen(
+            [self.vision_bin, self.mmproj_path, "--serve-stdin"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+        )
+        assert proc.stdout is not None
+        ready = proc.stdout.readline()
+        if ready != b"READY\n":
+            proc.kill()
+            raise RuntimeError(f"qwen4_vision_gpu failed to start: got {ready!r}")
+        self._proc = proc
+
+    def _close_locked(self) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.stdin is not None:
+                    self._proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+
+    def encode(self, payload: bytes, h: int, w: int) -> Tuple[int, bytes]:
+        import struct
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    if self._proc is None or self._proc.poll() is not None:
+                        self._start_locked()
+                    assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+                    self._proc.stdin.write(struct.pack("<II", h, w))
+                    self._proc.stdin.write(payload)
+                    self._proc.stdin.flush()
+                    hdr = self._read_exact(self._proc.stdout, 4)
+                    (n_tok,) = struct.unpack("<I", hdr)
+                    want = n_tok * 2048 * 2
+                    blob = self._read_exact(self._proc.stdout, want)
+                    return n_tok, blob
+                except Exception:
+                    self._close_locked()
+                    if attempt == 1:
+                        raise
+            raise RuntimeError("unreachable")
+
+    @staticmethod
+    def _read_exact(stream, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = stream.read(n - len(buf))
+            if not chunk:
+                raise RuntimeError(f"qwen4_vision_gpu EOF after {len(buf)}/{n} bytes")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+
 def encode_images_on_demand_cpu(
     mmproj_path: str,
     vision_bin: str,
     messages: List[Dict[str, Any]],
     max_dim: int = 768,
     cache_dir: Optional[Path] = None,
+    gpu_worker: Optional[_VisionGpuWorker] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str], int, Tuple[str, ...]]:
     """Replace image parts with <|vision_start|><|image_pad|>*N<|vision_end|> and encode via CPU helper.
 
@@ -707,29 +788,17 @@ def encode_images_on_demand_cpu(
                 ch_r = [lut[b] for b in rgb[0::3]]
                 ch_g = [lut[b] for b in rgb[1::3]]
                 ch_b = [lut[b] for b in rgb[2::3]]
-                fd_in, in_path = tempfile.mkstemp(prefix="q4vis_in_", suffix=".bin")
-                fd_out, out_path = tempfile.mkstemp(prefix="q4vis_out_", suffix=".bin")
-                os.close(fd_in)
-                os.close(fd_out)
-                try:
-                    with open(in_path, "wb") as fin:
-                        fin.write(struct.pack(f"<{len(ch_r)}f", *ch_r))
-                        fin.write(struct.pack(f"<{len(ch_g)}f", *ch_g))
-                        fin.write(struct.pack(f"<{len(ch_b)}f", *ch_b))
-                    t0 = time.monotonic()
-                    proc = subprocess.run(
-                        [vision_bin, mmproj_path, in_path, str(nh), str(nw), out_path],
-                        capture_output=True,
-                        text=True,
-                        timeout=120,
+                if gpu_worker is not None:
+                    payload = (
+                        struct.pack(f"<{len(ch_r)}f", *ch_r)
+                        + struct.pack(f"<{len(ch_g)}f", *ch_g)
+                        + struct.pack(f"<{len(ch_b)}f", *ch_b)
                     )
-                    if proc.returncode != 0:
-                        raise RuntimeError(f"Vision encoder failed (rc={proc.returncode}): {proc.stderr.strip()}")
-                    blob = Path(out_path).read_bytes()
-                    want = n_tok * 2048 * 2
-                    if len(blob) != want:
-                        raise RuntimeError(f"Vision embedding size mismatch: got={len(blob)} want={want}")
-                    sys.stderr.write(f"[vision] encoded {h64} {w}x{h} -> {nw}x{nh} ({n_tok} tok) on CPU in {time.monotonic()-t0:.2f}s\n")
+                    t0 = time.monotonic()
+                    got_tok, blob = gpu_worker.encode(payload, nh, nw)
+                    if got_tok != n_tok or len(blob) != n_tok * 2048 * 2:
+                        raise RuntimeError(f"GPU vision output mismatch: tok={got_tok}/{n_tok} bytes={len(blob)}")
+                    sys.stderr.write(f"[vision] encoded {h64} {w}x{h} -> {nw}x{nh} ({n_tok} tok) on GPU in {(time.monotonic()-t0)*1000:.1f}ms\n")
                     sys.stderr.flush()
                     if cache_file is not None:
                         tmp_cf = cache_dir / f"{full_key}.q4ve.tmp.{os.getpid()}"
@@ -742,12 +811,48 @@ def encode_images_on_demand_cpu(
                                 tmp_cf.unlink()
                             except OSError:
                                 pass
-                finally:
-                    for tp in (in_path, out_path):
-                        try:
-                            os.unlink(tp)
-                        except OSError:
-                            pass
+                else:
+                    fd_in, in_path = tempfile.mkstemp(prefix="q4vis_in_", suffix=".bin")
+                    fd_out, out_path = tempfile.mkstemp(prefix="q4vis_out_", suffix=".bin")
+                    os.close(fd_in)
+                    os.close(fd_out)
+                    try:
+                        with open(in_path, "wb") as fin:
+                            fin.write(struct.pack(f"<{len(ch_r)}f", *ch_r))
+                            fin.write(struct.pack(f"<{len(ch_g)}f", *ch_g))
+                            fin.write(struct.pack(f"<{len(ch_b)}f", *ch_b))
+                        t0 = time.monotonic()
+                        proc = subprocess.run(
+                            [vision_bin, mmproj_path, in_path, str(nh), str(nw), out_path],
+                            capture_output=True,
+                            text=True,
+                            timeout=120,
+                        )
+                        if proc.returncode != 0:
+                            raise RuntimeError(f"Vision encoder failed (rc={proc.returncode}): {proc.stderr.strip()}")
+                        blob = Path(out_path).read_bytes()
+                        want = n_tok * 2048 * 2
+                        if len(blob) != want:
+                            raise RuntimeError(f"Vision embedding size mismatch: got={len(blob)} want={want}")
+                        sys.stderr.write(f"[vision] encoded {h64} {w}x{h} -> {nw}x{nh} ({n_tok} tok) on CPU in {time.monotonic()-t0:.2f}s\n")
+                        sys.stderr.flush()
+                        if cache_file is not None:
+                            tmp_cf = cache_dir / f"{full_key}.q4ve.tmp.{os.getpid()}"
+                            try:
+                                tmp_cf.write_bytes(struct.pack("<III", n_tok, nw, nh) + blob)
+                                os.replace(tmp_cf, cache_file)
+                                _prune_vision_cache(cache_dir)
+                            except OSError:
+                                try:
+                                    tmp_cf.unlink()
+                                except OSError:
+                                    pass
+                    finally:
+                        for tp in (in_path, out_path):
+                            try:
+                                os.unlink(tp)
+                            except OSError:
+                                pass
             out_blobs.append(blob)
             img_hashes.append(h64)
             total_tok += n_tok
@@ -2076,6 +2181,7 @@ class ServerContext:
         self.vision_bin: Optional[str] = None
         self.vision_max_dim: int = 768
         self.vision_cache_dir: Optional[Path] = None
+        self.vision_gpu_worker: Optional[_VisionGpuWorker] = None
         self._active_responses: Dict[str, threading.Event] = {}
         self._active_responses_lock = threading.Lock()
         self.vision_enabled = False
@@ -2537,6 +2643,7 @@ class ServerContext:
                 self.mmproj_path, self.vision_bin, messages,
                 max_dim=self.vision_max_dim,
                 cache_dir=getattr(self, "vision_cache_dir", None),
+                gpu_worker=getattr(self, "vision_gpu_worker", None),
             )
             self._tls_vis.path = _vp
             self._tls_vis.count = _vc
@@ -4500,7 +4607,8 @@ def main() -> None:
     ap.add_argument("--vram-reserve-mb", type=int, default=None, help="VRAM reserve in MiB left free after loading experts (default: engine 384)")
     ap.add_argument("--ple-io", choices=["ram", "direct"], default=None, help="PLE n-gram table I/O mode: ram (default, 10.7 GiB pinned) or direct (O_DIRECT NVMe, saves 10.7 GiB RAM)")
     ap.add_argument("--mmproj", type=str, default=None, help="Path to mmproj-BF16.gguf for on-demand CPU vision")
-    ap.add_argument("--vision-max-dim", type=int, default=768, help="Max image side length for CPU vision encoder")
+    ap.add_argument("--vision-max-dim", type=int, default=768, help="Max image side length for vision encoder")
+    ap.add_argument("--vision-backend", choices=["cpu", "gpu"], default="cpu", help="Vision encoder backend: cpu (default, 0 MiB idle) or gpu (resident qwen4_vision_gpu daemon)")
     ap.add_argument("--ple-direct-cache", type=int, default=None, help="Exact-row cache size for --ple-io direct (0..524288; engine default 262144)")
     ap.add_argument("--auto-power-profile", action="store_true", help="Switch CPU power profile to performance during active requests and back to idle profile immediately after (Linux powerprofilesctl)")
     ap.add_argument("--idle-power-profile", choices=["power-saver", "balanced"], default="power-saver", help="Idle CPU profile when --auto-power-profile is enabled (default: power-saver)")
@@ -4704,16 +4812,29 @@ def main() -> None:
     )
     if args.mmproj:
         mp = Path(args.mmproj).expanduser()
-        vb = repo_root / "qwen4_vision_cpu"
-        if mp.is_file() and vb.is_file():
-            ctx.mmproj_path = str(mp)
-            ctx.vision_bin = str(vb)
-            ctx.vision_max_dim = max(64, int(args.vision_max_dim))
-            ctx.vision_cache_dir = Path(args.models_dir).expanduser().parent / "vision_cache"
-            ctx.vision_enabled = True
-            print(f"[vision] on-demand CPU vision ON (mmproj={mp.name}, max_dim={ctx.vision_max_dim}, cache={ctx.vision_cache_dir}, 0 MiB VRAM/RAM idle)")
+        if args.vision_backend == "gpu":
+            vb = repo_root / "qwen4_vision_gpu"
+            if mp.is_file() and vb.is_file():
+                ctx.mmproj_path = str(mp)
+                ctx.vision_bin = str(vb)
+                ctx.vision_max_dim = max(64, int(args.vision_max_dim))
+                ctx.vision_cache_dir = Path(args.models_dir).expanduser().parent / "vision_cache"
+                ctx.vision_gpu_worker = _VisionGpuWorker(str(vb), str(mp))
+                ctx.vision_enabled = True
+                print(f"[vision] resident GPU vision ON (mmproj={mp.name}, max_dim={ctx.vision_max_dim}, cache={ctx.vision_cache_dir})")
+            else:
+                print(f"[vision] WARNING: --mmproj --vision-backend gpu requested but missing file(s): mmproj={mp.is_file()} bin={vb.is_file()}")
         else:
-            print(f"[vision] WARNING: --mmproj requested but missing file(s): mmproj={mp.is_file()} bin={vb.is_file()}")
+            vb = repo_root / "qwen4_vision_cpu"
+            if mp.is_file() and vb.is_file():
+                ctx.mmproj_path = str(mp)
+                ctx.vision_bin = str(vb)
+                ctx.vision_max_dim = max(64, int(args.vision_max_dim))
+                ctx.vision_cache_dir = Path(args.models_dir).expanduser().parent / "vision_cache"
+                ctx.vision_enabled = True
+                print(f"[vision] on-demand CPU vision ON (mmproj={mp.name}, max_dim={ctx.vision_max_dim}, cache={ctx.vision_cache_dir}, 0 MiB VRAM/RAM idle)")
+            else:
+                print(f"[vision] WARNING: --mmproj requested but missing file(s): mmproj={mp.is_file()} bin={vb.is_file()}")
     if args.auto_power_profile or os.environ.get("QWEN4_AUTO_POWER_PROFILE") == "1":
         ctx.power_guard = _PowerProfileGuard(
             active_profile="performance",

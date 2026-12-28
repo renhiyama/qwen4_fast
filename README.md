@@ -1,5 +1,57 @@
 <div align="center">
 
+# `ren_qwen`
+
+### Production-hardened, multi-tier KV & vision inference engine fork of [`chenwainuo/qwen4_fast`](https://github.com/chenwainuo/qwen4_fast).
+
+Built and tuned for daily multi-agent coding workloads (`512K` INT4 KV, `DFlash2` speculative decoding) across consumer 12 GB and workstation 24 GB NVIDIA GPUs.
+
+</div>
+
+---
+
+## Hardware & Measured Live Performance
+
+Both daily-driver nodes serve **`Swift-Qwen4-35B-A3B-Uncensored-Heretic-GSQ-RCO-IQ3_XXS`** (`14.47 GiB`, `512K` INT4 KV, `--default-presence-penalty 0.25 --default-repetition-penalty 1.05`):
+
+| Node | Platform | GPU | CPU / RAM | PLE Mode | Vision | Decode tok/s | `200K` RAM ↔ VRAM Swap (med) |
+|---|---|---|---|---|---|---|---|
+| **`aorus-elite-ax`** | Bare-metal Linux | RTX 4070 `12 GiB` (`sm_89`) | i7-14700K · `31 GiB` | `direct` NVMe (`524K` cache) | On-demand CPU (`0 MiB` idle) | **`204.7`** avg (`201.4` med) | **`84 ms`** in / **`191 ms`** out |
+| **`aosp-build-vm`** | WSL2 Ubuntu 26.04 | RTX A5000 `24 GiB` (`sm_86`) | Xeon w7-3465X `24c/48t` · `200 GiB` | `ram` (`Q8_0` n-gram table) | Resident GPU (`855.9 MiB` weights) | **`240–255`** avg | **`169 ms`** in / **`637 ms`** out |
+
+*Measured GPU vision (`qwen4_vision_gpu`, BF16 cuBLAS Tensor Cores): `768×768` (576 tok) encodes in **`139.5 ms`** warm (`288.7 ms` first run, `786 ms` load), with **`cos = 0.999052`** parity vs CPU (`256×256`: `1,403 ms` GPU one-shot incl. load vs `17,580 ms` CPU).*
+
+---
+
+## Key Engineering Improvements Over Upstream (`renhiyama/ren_qwen`)
+
+### Multi-Tier KV Caching & `ContextPool`
+- **Host-RAM Whole-Context Swap** (`d755ce4`): Fast RAM-backed context switching for multi-agent resume instead of re-prefilling `100K–400K` prompts.
+- **CTXP v3 Append-Only Disk KV & Streaming Swap** (`1b307f1`, `09efb78`): Disk spilling with `fadvise`, append-only incremental checkpoints (only writes delta tokens), and `invalidate_all` correctness fix.
+- **Auto-Checkpoint & Graceful Flush** (`67670f6`): Flushes active KV state on `QUIT`/EOF and auto-checkpoints every `32K` tokens.
+- **RAM-Pool Spill Guards** (`dade77d`): Protects host RAM headroom before promoting/evicting snapshots so inference doesn't trigger OOM thrash on 32 GB hosts.
+- **Longer-Snapshot Priority Fix** (`3b6fa1e`): Always checks `ContextPool` even when a shorter shared system-prompt hits VRAM `prefix_cache`, eliminating repeated re-prefills of `35K–192K` histories (raising prefix hit rates to **`96–99%`**).
+
+### Adaptive Queueing & Scheduling
+- **Sticky FIFO Queue + Tier-Aware Cooldown** (`09efb78`, `94e3a2c`): RAM vs disk swap-cost-aware sticky holds to avoid unnecessary context thrash.
+- **Accurate Chat Key Resolution** (`6493722`): Prioritizes `prompt_cache_key` and first non-system user message over shared session headers so distinct subagents never collide.
+- **O(1) Adaptive Return-Time EWMA Scheduler** (`39172f3`, `50e3b72`): Harness-agnostic, bounded-LRU (`64` chats) EWMA measuring true `request_arrival - prev_turn_end` turnaround (excluding queue wait time). Automatically skips dead sticky holds (`ram-skip` / `disk-skip`) on slow-returning turns and tightens holds on fast loops (`QWEN4_RAM_SKIP_EWMA_S`, `QWEN4_DISK_SKIP_EWMA_S`).
+
+### Hybrid Vision Stack (CPU & GPU)
+- **On-Demand CPU Vision Encoder** (`8aaa451`): Zero-idle-VRAM `mmproj-BF16.gguf` ViT + 2×2 merger (`csrc/qwen4_vision_cpu.cpp`, OpenBLAS/OpenMP) wired into `engine_iq.cu` via `VIS_EMBS`.
+- **Content-Addressed `.q4ve` Cache** (`c8797b9`): Disk embedding cache and image-hashed KV/prefix reuse across turns and restarts.
+- **Resident CUDA/cuBLAS GPU Vision Daemon** (`92c5ca7`): Persistent `qwen4_vision_gpu --serve-stdin` daemon (`csrc/qwen4_vision_gpu.cu`, selectable via `--vision-backend {cpu,gpu}`), BF16 Tensor Core GEMMs + per-head FP32 softmax + BF16 `PV` scratch to keep total VRAM footprint lean (`~1.15–1.27 GiB` incl. context & scratch).
+
+### Production Ops & API Ergonomics
+- **Power & Process Tuning** (`1b307f1`, `40ad6fd`): Automatic Linux `powerprofilesctl` switching (`performance` active / `power-saver` idle), configurable `--pf-chunk 1024/2048`, `oom_score_adj=1000`, and `SCHED_OTHER`.
+- **Cancellation, Usage & CORS** (`dade77d`, `94e3a2c`, `f994b15`): Mid-prefill cancel, `/v1/responses/{id}/cancel`, `cached_tokens` usage reporting, persisted `state.json` profile forwarding, and cross-origin CORS for live monitoring dashboards.
+
+---
+
+<!-- Upstream README below -->
+
+<div align="center">
+
 # `qwen4_fast`
 
 ### Qwen4-35B-A3B, compiled for your machine.

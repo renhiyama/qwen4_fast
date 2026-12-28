@@ -1548,6 +1548,15 @@ class _FIFOTurnLock:
         self._sig_global_maxlen = 64
         self._ram_skip_ewma_s = _env_float("QWEN4_RAM_SKIP_EWMA_S", 1.2)
         self._disk_skip_ewma_s = _env_float("QWEN4_DISK_SKIP_EWMA_S", 5.0)
+        # Live prediction accuracy & estimated GPU time-saved tracker (O(1))
+        self._pending_decision: Dict[Any, Tuple[str, float, float, str, float]] = {}  # chat_key -> (kind, hold_s, pred_s, src, swap_cost_s)
+        self._stat_skips = 0
+        self._stat_skips_hit = 0
+        self._stat_holds = 0
+        self._stat_holds_hit = 0
+        self._stat_saved_s = 0.0
+        self._stat_events = 0
+        self._last_hold_log_key: Any = None
 
     def configure_ram_tier(self, slots: int, budget_mb: int) -> None:
         with self._cond:
@@ -1602,6 +1611,32 @@ class _FIFOTurnLock:
             gap = min(self._gap_max_sample_s, max(0.0, now - last_end))
             new_ewma = gap if ewma < 0.0 else (self._gap_alpha * gap + (1.0 - self._gap_alpha) * ewma)
             self._chat_gap[chat_key] = (now, new_ewma)
+            dec = self._pending_decision.pop(chat_key, None)
+            if dec is not None:
+                kind, hold_s, _pred_s, _src, swap_cost_s = dec
+                if kind == "skip":
+                    self._stat_skips += 1
+                    if gap > swap_cost_s:
+                        self._stat_skips_hit += 1
+                        self._stat_saved_s += min(hold_s, max(0.0, gap - swap_cost_s))
+                    else:
+                        self._stat_saved_s -= swap_cost_s
+                elif kind == "hold":
+                    self._stat_holds += 1
+                    if gap <= hold_s:
+                        self._stat_holds_hit += 1
+                    else:
+                        self._stat_saved_s -= hold_s
+                self._stat_events += 1
+                if self._stat_events % 10 == 0:
+                    sp = (100.0 * self._stat_skips_hit / self._stat_skips) if self._stat_skips else 0.0
+                    hp = (100.0 * self._stat_holds_hit / self._stat_holds) if self._stat_holds else 0.0
+                    sys.stderr.write(
+                        f"[queue-acc] skips={self._stat_skips} (hit={self._stat_skips_hit}/{self._stat_skips}, {sp:.1f}%) "
+                        f"| holds={self._stat_holds} (hit={self._stat_holds_hit}/{self._stat_holds}, {hp:.1f}%) "
+                        f"| est_saved={self._stat_saved_s:+.1f}s\n"
+                    )
+                    sys.stderr.flush()
             for sig in last_sigs:
                 ck = (chat_key, sig)
                 dq = self._chat_sig_samples.pop(ck, None)
@@ -1636,12 +1671,18 @@ class _FIFOTurnLock:
         entry = self._chat_gap.get(self._last_chat_key)
         return entry[1] if entry is not None else -1.0
 
-    def set_turn_tools(self, tool_calls: Any) -> None:
+    def set_turn_tools(self, tool_calls: Any, chat_key: Any = None) -> None:
         sigs, all_bg = _extract_tool_signatures(tool_calls)
         with self._cond:
             if self._owner == threading.get_ident():
                 self._owner_sigs = sigs
                 self._owner_all_bg = all_bg
+            key = chat_key if chat_key is not None else self._last_chat_key
+            if key is not None:
+                self._chat_last_sigs.pop(key, None)
+                self._chat_last_sigs[key] = (sigs, all_bg)
+                while len(self._chat_last_sigs) > 64:
+                    del self._chat_last_sigs[next(iter(self._chat_last_sigs))]
 
     def _predict_last_turn(self) -> Tuple[float, str, bool]:
         if self._last_chat_key is None:
@@ -1661,7 +1702,7 @@ class _FIFOTurnLock:
                     best_src = sig
                 continue
             gdq = self._global_sig_samples.get(sig)
-            if gdq is not None and len(gdq) >= 2:
+            if gdq is not None and len(gdq) >= 1:
                 p = self._median(gdq)
                 if p > best_pred:
                     best_pred = p
@@ -1747,6 +1788,7 @@ class _FIFOTurnLock:
                                 self._owner_sigs = ()
                                 self._owner_all_bg = False
                                 self._last_skip_log_key = None
+                                self._last_hold_log_key = None
                                 break
                             if self._waiters[0] is entry:
                                 eff_s, tier = self._effective_sticky(chat_key) if is_other else (self._sticky_s, "disk")
@@ -1757,6 +1799,9 @@ class _FIFOTurnLock:
                                 if is_other and eff_s <= 0.0 and "-skip" in tier and self._last_skip_log_key != self._last_chat_key:
                                     self._last_skip_log_key = self._last_chat_key
                                     _pred, _src, _ = self._predict_last_turn()
+                                    _base = self._sticky_ram_s if tier.startswith("ram") else self._sticky_s
+                                    _swap_c = 0.35 if tier.startswith("ram") else 1.2
+                                    self._pending_decision[self._last_chat_key] = ("skip", _base, _pred, _src, _swap_c)
                                     sys.stderr.write(
                                         f"[queue] sticky skip ({tier}, pred={_pred:.2f}s) -> swap now\n"
                                     )
@@ -1772,6 +1817,7 @@ class _FIFOTurnLock:
                                     self._owner_sigs = ()
                                     self._owner_all_bg = False
                                     self._last_skip_log_key = None
+                                    self._last_hold_log_key = None
                                     break
                                 if self._other_wait_start is None:
                                     self._other_wait_start = now
@@ -1782,6 +1828,11 @@ class _FIFOTurnLock:
                                     continue
                                 if not logged_sticky:
                                     wait_t0 = wait_t0 or now
+                                    if self._last_hold_log_key != self._last_chat_key:
+                                        self._last_hold_log_key = self._last_chat_key
+                                        _pred, _src, _ = self._predict_last_turn()
+                                        _swap_c = 0.35 if tier.startswith("ram") else 1.2
+                                        self._pending_decision[self._last_chat_key] = ("hold", rem, _pred, _src, _swap_c)
                                     sys.stderr.write(
                                         f"[queue] sticky hold ({tier}) for active chat (up to {rem:.1f}s)\n"
                                     )
@@ -1830,10 +1881,11 @@ class _FIFOTurnLock:
                                 break
                         has_other_waiter = (other_waiter_key is not None)
                         if prev_key is not None:
-                            self._chat_last_sigs.pop(prev_key, None)
-                            self._chat_last_sigs[prev_key] = (self._owner_sigs, self._owner_all_bg)
-                            while len(self._chat_last_sigs) > 64:
-                                del self._chat_last_sigs[next(iter(self._chat_last_sigs))]
+                            if self._owner_sigs or self._owner_all_bg:
+                                self._chat_last_sigs.pop(prev_key, None)
+                                self._chat_last_sigs[prev_key] = (self._owner_sigs, self._owner_all_bg)
+                                while len(self._chat_last_sigs) > 64:
+                                    del self._chat_last_sigs[next(iter(self._chat_last_sigs))]
                             self._record_release_gap(prev_key, now)
                             self._last_chat_key = prev_key
                             if followup and self._sticky_s > 0.0:

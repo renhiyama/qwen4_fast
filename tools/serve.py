@@ -1484,12 +1484,14 @@ class _FIFOTurnLock:
         wait_t0: Optional[float] = None
         logged_wait = False
         logged_sticky = False
+        arrival_ts = time.monotonic()
         with self._cond:
             if self._owner == tid:
                 self._depth += 1
                 reentrant = True
             else:
                 reentrant = False
+                self._record_acquire_gap(chat_key, arrival_ts)
                 entry: List[Any] = [object(), chat_key]
                 self._waiters.append(entry)
                 try:
@@ -1515,7 +1517,6 @@ class _FIFOTurnLock:
                                 self._depth = 1
                                 self._owner_key = chat_key
                                 self._owner_followup = False
-                                self._record_acquire_gap(chat_key, now)
                                 self._last_skip_log_key = None
                                 break
                             if self._waiters[0] is entry:
@@ -1538,7 +1539,6 @@ class _FIFOTurnLock:
                                     self._depth = 1
                                     self._owner_key = chat_key
                                     self._owner_followup = False
-                                    self._record_acquire_gap(chat_key, now)
                                     self._last_skip_log_key = None
                                     break
                                 if self._other_wait_start is None:

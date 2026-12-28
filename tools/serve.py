@@ -1353,6 +1353,159 @@ def _read_mem_available_bytes() -> int:
     return 0
 
 
+
+_FAST_SHELL_VERBS = frozenset({
+    "chmod", "chown", "ls", "cd", "pwd", "mkdir", "touch", "rm", "cp", "mv", "ln",
+    "echo", "printf", "export", "unset", "set", "true", "false", "cat", "head",
+    "tail", "wc", "stat", "test", "[", "[[", "source", ".", "dirname", "basename",
+    "realpath", "which", "type", "grep", "rg", "sed", "awk", "tr", "cut", "sort",
+    "uniq", "jq", "tee", "find", "fd", "whoami", "id", "date", "uname", "hostname",
+    "env", "printenv", "true", "false", "sleep",
+})
+_SHELL_WRAPPERS = frozenset({
+    "env", "time", "timeout", "nice", "ionice", "sudo", "stdbuf", "setsid", "nohup",
+    "command", "exec", "xargs",
+})
+_SHELL_HEREDOC_START_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_SHELL_SPLIT_RE = re.compile(r"\|\||&&|[;|\n]")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _strip_heredocs_and_quotes(cmd: str) -> str:
+    """Strip heredoc bodies (<<EOF ... EOF) and quoted string contents safely."""
+    out_lines: List[str] = []
+    pending_delims: List[str] = []
+    for line in cmd.splitlines():
+        if pending_delims:
+            if line.strip() == pending_delims[0]:
+                pending_delims.pop(0)
+            continue
+        for m in _SHELL_HEREDOC_START_RE.finditer(line):
+            pending_delims.append(m.group(2))
+        # Replace quoted spans with empty placeholders so quoted text doesn't look like commands
+        buf: List[str] = []
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                q = ch
+                i += 1
+                while i < n:
+                    if q == '"' and line[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if line[i] == q:
+                        i += 1
+                        break
+                    i += 1
+                buf.append(" _Q_ ")
+                continue
+            buf.append(ch)
+            i += 1
+        out_lines.append("".join(buf))
+    return "\n".join(out_lines)
+
+
+def _parse_shell_verbs(cmd: str) -> List[str]:
+    """Extract non-trivial command verb basenames from a shell command string."""
+    cleaned = _strip_heredocs_and_quotes(cmd)
+    verbs: List[str] = []
+    for seg in _SHELL_SPLIT_RE.split(cleaned):
+        tokens = seg.split()
+        if not tokens:
+            continue
+        i = 0
+        skip_next = False
+        while i < len(tokens):
+            tok = tokens[i]
+            if skip_next:
+                skip_next = False
+                i += 1
+                continue
+            if tok == "_Q_" or tok.startswith(("#", ">", "<")):
+                i += 1
+                continue
+            if _ENV_ASSIGN_RE.match(tok):
+                i += 1
+                continue
+            base = os.path.basename(tok).lower()
+            if base in _SHELL_WRAPPERS:
+                if base == "timeout":
+                    # skip optional flags and duration arg
+                    i += 1
+                    while i < len(tokens) and tokens[i].startswith("-"):
+                        i += 1
+                    if i < len(tokens):
+                        i += 1
+                    continue
+                i += 1
+                while i < len(tokens) and tokens[i].startswith("-"):
+                    i += 1
+                continue
+            if base.startswith("-") or base in ("do", "then", "else", "elif", "fi", "done", "esac", "in", "{", "}", "!", "if", "for", "while", "case"):
+                i += 1
+                continue
+            if base and base not in _FAST_SHELL_VERBS:
+                # Filter out bare redirects/punctuation
+                if re.match(r"^[a-z0-9._+-]+$", base):
+                    verbs.append(base)
+            break
+    return sorted(set(verbs))
+
+
+def _extract_tool_signatures(tool_calls: Any) -> Tuple[Tuple[str, ...], bool]:
+    """Return (sorted_unique_signatures, all_background) for emitted tool calls."""
+    if not tool_calls or not isinstance(tool_calls, list):
+        return (), False
+    sigs: List[str] = []
+    saw_bg = False
+    saw_fg = False
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        name = str(fn.get("name") or "").strip().lower()
+        if not name:
+            continue
+        raw_args = fn.get("arguments")
+        args: Dict[str, Any] = {}
+        if isinstance(raw_args, dict):
+            args = raw_args
+        elif isinstance(raw_args, str) and raw_args.strip():
+            try:
+                parsed = json.loads(raw_args)
+                if isinstance(parsed, dict):
+                    args = parsed
+            except Exception:
+                args = {}
+        is_bg = (
+            args.get("background") is True
+            or args.get("run_in_background") is True
+            or str(args.get("background", "")).strip().lower() == "true"
+            or str(args.get("run_in_background", "")).strip().lower() == "true"
+        )
+        if is_bg:
+            saw_bg = True
+            continue
+        saw_fg = True
+        cmd = args.get("command") or args.get("cmd")
+        if isinstance(cmd, str) and cmd.strip():
+            verbs = _parse_shell_verbs(cmd)
+            if verbs:
+                for v in verbs[:4]:
+                    sigs.append(f"{name}:{v}")
+            else:
+                sigs.append(f"{name}:fast")
+        else:
+            sigs.append(name)
+    all_bg = saw_bg and not saw_fg
+    return tuple(sorted(set(sigs))), all_bg
+
+
 class _FIFOTurnLock:
     """Strict FIFO re-entrant turn lock with tier-aware sticky window (RAM vs disk)."""
 
@@ -1379,13 +1532,22 @@ class _FIFOTurnLock:
         self._ram_budget_bytes = 0
         self._ram_chats: Dict[Any, int] = {}      # chat_key -> approx bytes (insertion/LRU order)
         self._last_chat_bytes = 0
-        # Adaptive O(1) per-chat return-time EWMA (harness-agnostic, bounded LRU)
+        # Adaptive per-chat EWMA + per-(chat, tool/cmd) bounded LRU median predictor
         self._chat_gap: Dict[Any, Tuple[float, float]] = {}  # chat_key -> (last_end_ts, ewma_gap_s; -1 if unset)
+        self._chat_last_sigs: Dict[Any, Tuple[Tuple[str, ...], bool]] = {}  # chat_key -> (sigs, all_bg)
+        self._owner_sigs: Tuple[str, ...] = ()
+        self._owner_all_bg = False
+        self._chat_sig_samples: Dict[Tuple[Any, str], deque] = {}  # (chat_key, sig) -> deque(maxlen=32)
+        self._global_sig_samples: Dict[str, deque] = {}            # sig -> deque(maxlen=64)
         self._last_skip_log_key: Any = None
         self._gap_alpha = 0.35
-        self._gap_max_sample_s = 30.0
+        self._gap_max_sample_s = 60.0
+        self._sig_max_chat_entries = 500
+        self._sig_max_global_entries = 200
+        self._sig_chat_maxlen = 32
+        self._sig_global_maxlen = 64
         self._ram_skip_ewma_s = _env_float("QWEN4_RAM_SKIP_EWMA_S", 1.2)
-        self._disk_skip_ewma_s = _env_float("QWEN4_DISK_SKIP_EWMA_S", 6.0)
+        self._disk_skip_ewma_s = _env_float("QWEN4_DISK_SKIP_EWMA_S", 5.0)
 
     def configure_ram_tier(self, slots: int, budget_mb: int) -> None:
         with self._cond:
@@ -1420,17 +1582,42 @@ class _FIFOTurnLock:
                     break
                 del self._ram_chats[oldest]
 
+    @staticmethod
+    def _median(dq: deque) -> float:
+        s = sorted(dq)
+        return float(s[len(s) // 2])
+
     def _record_acquire_gap(self, chat_key: Any, now: float) -> None:
         if chat_key is None:
             return
+        last_sigs, all_bg = self._chat_last_sigs.get(chat_key, ((), False))
         prev = self._chat_gap.pop(chat_key, None)
         if prev is None:
             self._chat_gap[chat_key] = (now, -1.0)
+        elif all_bg:
+            # Backgrounded tool returns immediately to the AI; do not pollute slow command timings
+            self._chat_gap[chat_key] = (now, prev[1])
         else:
             last_end, ewma = prev
             gap = min(self._gap_max_sample_s, max(0.0, now - last_end))
             new_ewma = gap if ewma < 0.0 else (self._gap_alpha * gap + (1.0 - self._gap_alpha) * ewma)
             self._chat_gap[chat_key] = (now, new_ewma)
+            for sig in last_sigs:
+                ck = (chat_key, sig)
+                dq = self._chat_sig_samples.pop(ck, None)
+                if dq is None:
+                    dq = deque(maxlen=self._sig_chat_maxlen)
+                dq.append(gap)
+                self._chat_sig_samples[ck] = dq
+                while len(self._chat_sig_samples) > self._sig_max_chat_entries:
+                    del self._chat_sig_samples[next(iter(self._chat_sig_samples))]
+                gdq = self._global_sig_samples.pop(sig, None)
+                if gdq is None:
+                    gdq = deque(maxlen=self._sig_global_maxlen)
+                gdq.append(gap)
+                self._global_sig_samples[sig] = gdq
+                while len(self._global_sig_samples) > self._sig_max_global_entries:
+                    del self._global_sig_samples[next(iter(self._global_sig_samples))]
         while len(self._chat_gap) > 64:
             del self._chat_gap[next(iter(self._chat_gap))]
 
@@ -1449,6 +1636,43 @@ class _FIFOTurnLock:
         entry = self._chat_gap.get(self._last_chat_key)
         return entry[1] if entry is not None else -1.0
 
+    def set_turn_tools(self, tool_calls: Any) -> None:
+        sigs, all_bg = _extract_tool_signatures(tool_calls)
+        with self._cond:
+            if self._owner == threading.get_ident():
+                self._owner_sigs = sigs
+                self._owner_all_bg = all_bg
+
+    def _predict_last_turn(self) -> Tuple[float, str, bool]:
+        if self._last_chat_key is None:
+            return -1.0, "cold", False
+        sigs, all_bg = self._chat_last_sigs.get(self._last_chat_key, ((), False))
+        if all_bg:
+            return 0.05, "bg", True
+        ewma = self._last_chat_ewma()
+        best_pred = -1.0
+        best_src = "cold"
+        for sig in sigs:
+            dq = self._chat_sig_samples.get((self._last_chat_key, sig))
+            if dq is not None and len(dq) >= 3:
+                p = self._median(dq)
+                if p > best_pred:
+                    best_pred = p
+                    best_src = sig
+                continue
+            gdq = self._global_sig_samples.get(sig)
+            if gdq is not None and len(gdq) >= 2:
+                p = self._median(gdq)
+                if p > best_pred:
+                    best_pred = p
+                    best_src = f"g:{sig}"
+                continue
+        if best_pred >= 0.0:
+            return best_pred, best_src, False
+        if ewma >= 0.0:
+            return ewma, "ewma", False
+        return -1.0, "cold", False
+
     def _effective_sticky(self, incoming_key: Any) -> Tuple[float, str]:
         if self._sticky_s <= 0.0:
             return 0.0, "off"
@@ -1461,16 +1685,19 @@ class _FIFOTurnLock:
             in_hot_ram = (incoming_key is not None and incoming_key in self._ram_chats)
             if out_fits and has_headroom and in_hot_ram:
                 base_s, tier = min(self._sticky_ram_s, self._sticky_s), "ram"
-        ewma = self._last_chat_ewma()
-        if ewma >= 0.0:
+        pred, src, is_bg = self._predict_last_turn()
+        if is_bg:
+            # Background shell call returns immediately; brief hold avoids pointless swap
+            return min(base_s, 0.5), f"{tier}:bg"
+        if pred >= 0.0:
             if tier == "ram":
-                if ewma > self._ram_skip_ewma_s:
-                    return 0.0, "ram-skip"
-                return min(base_s, max(0.4, ewma * 1.25)), "ram"
+                if pred > self._ram_skip_ewma_s:
+                    return 0.0, f"ram-skip:{src}"
+                return min(base_s, max(0.35, pred * 1.2)), f"ram:{src}"
             else:
-                if ewma > self._disk_skip_ewma_s:
-                    return 0.0, "disk-skip"
-                return min(base_s, max(1.0, ewma * 1.5)), "disk"
+                if pred > self._disk_skip_ewma_s:
+                    return 0.0, f"disk-skip:{src}"
+                return min(base_s, max(0.8, pred * 1.35)), f"disk:{src}"
         return base_s, tier
 
     def set_followup(self, expect_followup: bool) -> None:
@@ -1517,6 +1744,8 @@ class _FIFOTurnLock:
                                 self._depth = 1
                                 self._owner_key = chat_key
                                 self._owner_followup = False
+                                self._owner_sigs = ()
+                                self._owner_all_bg = False
                                 self._last_skip_log_key = None
                                 break
                             if self._waiters[0] is entry:
@@ -1525,10 +1754,11 @@ class _FIFOTurnLock:
                                 if is_other and self._sticky_until > 0.0 and eff_s < self._sticky_active_s:
                                     base = self._other_wait_start if self._other_wait_start is not None else now
                                     eff_until = min(self._sticky_until, base + eff_s)
-                                if is_other and eff_s <= 0.0 and tier.endswith("-skip") and self._last_skip_log_key != self._last_chat_key:
+                                if is_other and eff_s <= 0.0 and "-skip" in tier and self._last_skip_log_key != self._last_chat_key:
                                     self._last_skip_log_key = self._last_chat_key
+                                    _pred, _src, _ = self._predict_last_turn()
                                     sys.stderr.write(
-                                        f"[queue] sticky skip ({tier}, ewma={self._last_chat_ewma():.2f}s) -> swap now\n"
+                                        f"[queue] sticky skip ({tier}, pred={_pred:.2f}s) -> swap now\n"
                                     )
                                     sys.stderr.flush()
                                 if not is_other or now >= eff_until:
@@ -1539,6 +1769,8 @@ class _FIFOTurnLock:
                                     self._depth = 1
                                     self._owner_key = chat_key
                                     self._owner_followup = False
+                                    self._owner_sigs = ()
+                                    self._owner_all_bg = False
                                     self._last_skip_log_key = None
                                     break
                                 if self._other_wait_start is None:
@@ -1598,6 +1830,10 @@ class _FIFOTurnLock:
                                 break
                         has_other_waiter = (other_waiter_key is not None)
                         if prev_key is not None:
+                            self._chat_last_sigs.pop(prev_key, None)
+                            self._chat_last_sigs[prev_key] = (self._owner_sigs, self._owner_all_bg)
+                            while len(self._chat_last_sigs) > 64:
+                                del self._chat_last_sigs[next(iter(self._chat_last_sigs))]
                             self._record_release_gap(prev_key, now)
                             self._last_chat_key = prev_key
                             if followup and self._sticky_s > 0.0:
@@ -1647,7 +1883,7 @@ class EngineWorker:
         self.sampling_enabled = sampling_enabled
         self.proc: Optional[subprocess.Popen[str]] = None
         self.lock = _FIFOTurnLock(
-            sticky_s=_env_float("QWEN4_STICKY_SWAP_S", 25.0),
+            sticky_s=_env_float("QWEN4_STICKY_SWAP_S", 5.0),
             sticky_ram_s=_env_float("QWEN4_STICKY_RAM_S", 3.0),
         )
         try:
@@ -4071,6 +4307,8 @@ def make_handler(ctx: ServerContext):
                         }
                         output_items.insert(msg_index if msg_index is not None else 0, msg_item)
                     out_toks = stats.get("completion_tokens", 0)
+                    if has_tools:
+                        ctx.worker.lock.set_turn_tools(tool_items)
                     finish_reason = "tool_calls" if has_tools else "completed"
                     ctx.end_request(in_toks, stats, finish_reason)
                     ended = True
@@ -4200,6 +4438,8 @@ def make_handler(ctx: ServerContext):
                 if msg_started:
                     final_items.insert(msg_index, msg_done)
                 out_toks = stats.get("completion_tokens", 0)
+                if output_items:
+                    ctx.worker.lock.set_turn_tools(output_items)
                 finish_reason = "tool_calls" if output_items else "completed"
                 if alive:
                     self._send_sse_event("response.completed", {
@@ -4442,6 +4682,7 @@ def make_handler(ctx: ServerContext):
 
                 comp_tokens = stats.get("completion_tokens", 0)
                 if tool_calls_out:
+                    ctx.worker.lock.set_turn_tools(tool_calls_out)
                     finish_reason = "tool_calls"
                 elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
                     finish_reason = "stop"
@@ -4590,6 +4831,7 @@ def make_handler(ctx: ServerContext):
 
                 comp_tokens = stats.get("completion_tokens", 0)
                 if tool_calls:
+                    ctx.worker.lock.set_turn_tools(tool_calls)
                     finish_reason = "tool_calls"
                 elif hit_eos_token or hit_stop_string or comp_tokens < max_tokens:
                     finish_reason = "stop"

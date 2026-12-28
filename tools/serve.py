@@ -1379,6 +1379,13 @@ class _FIFOTurnLock:
         self._ram_budget_bytes = 0
         self._ram_chats: Dict[Any, int] = {}      # chat_key -> approx bytes (insertion/LRU order)
         self._last_chat_bytes = 0
+        # Adaptive O(1) per-chat return-time EWMA (harness-agnostic, bounded LRU)
+        self._chat_gap: Dict[Any, Tuple[float, float]] = {}  # chat_key -> (last_end_ts, ewma_gap_s; -1 if unset)
+        self._last_skip_log_key: Any = None
+        self._gap_alpha = 0.35
+        self._gap_max_sample_s = 30.0
+        self._ram_skip_ewma_s = _env_float("QWEN4_RAM_SKIP_EWMA_S", 1.2)
+        self._disk_skip_ewma_s = _env_float("QWEN4_DISK_SKIP_EWMA_S", 6.0)
 
     def configure_ram_tier(self, slots: int, budget_mb: int) -> None:
         with self._cond:
@@ -1413,9 +1420,39 @@ class _FIFOTurnLock:
                     break
                 del self._ram_chats[oldest]
 
+    def _record_acquire_gap(self, chat_key: Any, now: float) -> None:
+        if chat_key is None:
+            return
+        prev = self._chat_gap.pop(chat_key, None)
+        if prev is None:
+            self._chat_gap[chat_key] = (now, -1.0)
+        else:
+            last_end, ewma = prev
+            gap = min(self._gap_max_sample_s, max(0.0, now - last_end))
+            new_ewma = gap if ewma < 0.0 else (self._gap_alpha * gap + (1.0 - self._gap_alpha) * ewma)
+            self._chat_gap[chat_key] = (now, new_ewma)
+        while len(self._chat_gap) > 64:
+            del self._chat_gap[next(iter(self._chat_gap))]
+
+    def _record_release_gap(self, chat_key: Any, now: float) -> None:
+        if chat_key is None:
+            return
+        prev = self._chat_gap.pop(chat_key, None)
+        ewma = prev[1] if prev is not None else -1.0
+        self._chat_gap[chat_key] = (now, ewma)
+        while len(self._chat_gap) > 64:
+            del self._chat_gap[next(iter(self._chat_gap))]
+
+    def _last_chat_ewma(self) -> float:
+        if self._last_chat_key is None:
+            return -1.0
+        entry = self._chat_gap.get(self._last_chat_key)
+        return entry[1] if entry is not None else -1.0
+
     def _effective_sticky(self, incoming_key: Any) -> Tuple[float, str]:
         if self._sticky_s <= 0.0:
             return 0.0, "off"
+        base_s, tier = self._sticky_s, "disk"
         if self._ram_slots > 0 and self._ram_budget_bytes > 0:
             out_bytes = self._last_chat_bytes
             out_fits = (out_bytes <= self._ram_budget_bytes)
@@ -1423,8 +1460,18 @@ class _FIFOTurnLock:
             has_headroom = (avail == 0 or avail >= out_bytes + self._MIN_HEADROOM_BYTES)
             in_hot_ram = (incoming_key is not None and incoming_key in self._ram_chats)
             if out_fits and has_headroom and in_hot_ram:
-                return min(self._sticky_ram_s, self._sticky_s), "ram"
-        return self._sticky_s, "disk"
+                base_s, tier = min(self._sticky_ram_s, self._sticky_s), "ram"
+        ewma = self._last_chat_ewma()
+        if ewma >= 0.0:
+            if tier == "ram":
+                if ewma > self._ram_skip_ewma_s:
+                    return 0.0, "ram-skip"
+                return min(base_s, max(0.4, ewma * 1.25)), "ram"
+            else:
+                if ewma > self._disk_skip_ewma_s:
+                    return 0.0, "disk-skip"
+                return min(base_s, max(1.0, ewma * 1.5)), "disk"
+        return base_s, tier
 
     def set_followup(self, expect_followup: bool) -> None:
         with self._cond:
@@ -1468,6 +1515,8 @@ class _FIFOTurnLock:
                                 self._depth = 1
                                 self._owner_key = chat_key
                                 self._owner_followup = False
+                                self._record_acquire_gap(chat_key, now)
+                                self._last_skip_log_key = None
                                 break
                             if self._waiters[0] is entry:
                                 eff_s, tier = self._effective_sticky(chat_key) if is_other else (self._sticky_s, "disk")
@@ -1475,6 +1524,12 @@ class _FIFOTurnLock:
                                 if is_other and self._sticky_until > 0.0 and eff_s < self._sticky_active_s:
                                     base = self._other_wait_start if self._other_wait_start is not None else now
                                     eff_until = min(self._sticky_until, base + eff_s)
+                                if is_other and eff_s <= 0.0 and tier.endswith("-skip") and self._last_skip_log_key != self._last_chat_key:
+                                    self._last_skip_log_key = self._last_chat_key
+                                    sys.stderr.write(
+                                        f"[queue] sticky skip ({tier}, ewma={self._last_chat_ewma():.2f}s) -> swap now\n"
+                                    )
+                                    sys.stderr.flush()
                                 if not is_other or now >= eff_until:
                                     self._waiters.popleft()
                                     if is_other:
@@ -1483,6 +1538,8 @@ class _FIFOTurnLock:
                                     self._depth = 1
                                     self._owner_key = chat_key
                                     self._owner_followup = False
+                                    self._record_acquire_gap(chat_key, now)
+                                    self._last_skip_log_key = None
                                     break
                                 if self._other_wait_start is None:
                                     self._other_wait_start = now
@@ -1541,6 +1598,7 @@ class _FIFOTurnLock:
                                 break
                         has_other_waiter = (other_waiter_key is not None)
                         if prev_key is not None:
+                            self._record_release_gap(prev_key, now)
                             self._last_chat_key = prev_key
                             if followup and self._sticky_s > 0.0:
                                 eff_s, tier = self._effective_sticky(other_waiter_key) if has_other_waiter else (self._sticky_s, "disk")

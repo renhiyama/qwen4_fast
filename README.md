@@ -36,6 +36,12 @@ Both daily-driver nodes serve **`Swift-Qwen4-35B-A3B-Uncensored-Heretic-GSQ-RCO-
 - **Sticky FIFO Queue + Tier-Aware Cooldown** (`09efb78`, `94e3a2c`): RAM vs disk swap-cost-aware sticky holds to avoid unnecessary context thrash.
 - **Accurate Chat Key Resolution** (`6493722`): Prioritizes `prompt_cache_key` and first non-system user message over shared session headers so distinct subagents never collide.
 - **O(1) Adaptive Return-Time EWMA Scheduler** (`39172f3`, `50e3b72`): Harness-agnostic, bounded-LRU (`64` chats) EWMA measuring true `request_arrival - prev_turn_end` turnaround (excluding queue wait time). Automatically skips dead sticky holds (`ram-skip` / `disk-skip`) on slow-returning turns and tightens holds on fast loops (`QWEN4_RAM_SKIP_EWMA_S`, `QWEN4_DISK_SKIP_EWMA_S`).
+- **Heredoc-Safe Per-Tool / Shell-Command Median Predictor** (`542487a`, `19729b9`): Strips heredoc bodies (`<<EOF ... EOF`) and quoted strings, ignores fast setup utilities (`chmod`, `ls`, `cd`, `cat`, `grep`, etc.) and wrappers (`timeout`, `env`, `sudo`), excludes `background: true` calls from slow timings, and lowers cold `disk` default hold from `25s → 5s`. Two-level bounded LRU median cache (`32` samples per `(chat, sig)`, `64` global per `sig`; **`10.2 µs/call`** parse, **`0.47 µs/call`** median).
+  - *Measured live on `aosp` (~8.5 min, `78` turns):* **`56/56` skip accuracy (`100.0%`)**, **`+124.1s`** estimated GPU idle time saved (**`~2.2s`/skip**, zero false skips) across real signatures (`shell:ssh`, `g:shell:ssh`, `shell:scp`, `shell:git`).
+
+### Cherry-Picked Upstream Fixes (with Credit)
+- **PR `#87` (`c719bf8`, author: `vincent` / `@skygunner`)**: Aligns T=1 MoE `Q8_1` rounding with batched verification and excludes padded DFlash head rows from Top-16 draft candidates.
+- **PR `#84` (`8c0d3f8`, author: `vincent` / `@skygunner`)**: Finishes final `2–8` speculative tail positions near `max_seq` using single-token decode instead of stopping early.
 
 ### Hybrid Vision Stack (CPU & GPU)
 - **On-Demand CPU Vision Encoder** (`8aaa451`): Zero-idle-VRAM `mmproj-BF16.gguf` ViT + 2×2 merger (`csrc/qwen4_vision_cpu.cpp`, OpenBLAS/OpenMP) wired into `engine_iq.cu` via `VIS_EMBS`.

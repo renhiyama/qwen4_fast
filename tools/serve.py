@@ -1506,6 +1506,22 @@ def _extract_tool_signatures(tool_calls: Any) -> Tuple[Tuple[str, ...], bool]:
     return tuple(sorted(set(sigs))), all_bg
 
 
+def _is_priority_user_prompt(messages: Any) -> bool:
+    """Return True when the latest message is a direct user prompt (not a tool result)."""
+    if not messages or not isinstance(messages, list):
+        return False
+    last = messages[-1]
+    if not isinstance(last, dict):
+        return False
+    if str(last.get("role") or "").strip().lower() != "user":
+        return False
+    content = last.get("content")
+    if isinstance(content, list):
+        if any(isinstance(p, dict) and p.get("type") in ("tool_result", "tool_response") for p in content):
+            return False
+    return True
+
+
 class _FIFOTurnLock:
     """Strict FIFO re-entrant turn lock with tier-aware sticky window (RAM vs disk)."""
 
@@ -1747,7 +1763,7 @@ class _FIFOTurnLock:
                 self._owner_followup = bool(expect_followup)
 
     @contextlib.contextmanager
-    def turn(self, chat_key: Any = None) -> Iterable["_FIFOTurnLock"]:
+    def turn(self, chat_key: Any = None, priority: bool = False) -> Iterable["_FIFOTurnLock"]:
         tid = threading.get_ident()
         wait_t0: Optional[float] = None
         logged_wait = False
@@ -1760,8 +1776,34 @@ class _FIFOTurnLock:
             else:
                 reentrant = False
                 self._record_acquire_gap(chat_key, arrival_ts)
-                entry: List[Any] = [object(), chat_key]
-                self._waiters.append(entry)
+                # [ticket, chat_key, priority, arrival_ts, jumped_count]
+                entry: List[Any] = [object(), chat_key, bool(priority), arrival_ts, 0]
+                if priority and self._waiters:
+                    max_wait_s = _env_float("QWEN4_PRIORITY_MAX_STARVE_S", 60.0)
+                    max_jumps = 2
+                    now_enq = arrival_ts
+                    insert_idx = len(self._waiters)
+                    for idx in range(len(self._waiters) - 1, -1, -1):
+                        w = self._waiters[idx]
+                        w_prio = w[2] if len(w) > 2 else False
+                        w_arr = w[3] if len(w) > 3 else now_enq
+                        w_jmp = w[4] if len(w) > 4 else 0
+                        if w_prio or (now_enq - w_arr) >= max_wait_s or w_jmp >= max_jumps:
+                            break
+                        insert_idx = idx
+                    if insert_idx < len(self._waiters):
+                        for idx in range(insert_idx, len(self._waiters)):
+                            if len(self._waiters[idx]) > 4:
+                                self._waiters[idx][4] += 1
+                        self._waiters.insert(insert_idx, entry)
+                        sys.stderr.write(
+                            f"[queue] priority user prompt inserted (pos={insert_idx + 1}/{len(self._waiters)})\n"
+                        )
+                        sys.stderr.flush()
+                    else:
+                        self._waiters.append(entry)
+                else:
+                    self._waiters.append(entry)
                 try:
                     while True:
                         now = time.monotonic()
@@ -2117,6 +2159,7 @@ class EngineWorker:
         vis_embs_count: int = 0,
         vis_hashes: Tuple[str, ...] = (),
         chat_key_override: Any = None,
+        priority_override: bool = False,
     ) -> Iterable[Tuple[str, Any]]:
         """
         Yield ('tokens', [id, ...]) as each speculative verify step completes,
@@ -2128,7 +2171,7 @@ class EngineWorker:
 
         chat_key = chat_key_override if chat_key_override is not None else _chat_prefix_key(prompt_ids)
         saw_tc = False
-        with self.lock.turn(chat_key):
+        with self.lock.turn(chat_key, priority=bool(priority_override)):
             if self.proc is None or self.proc.poll() is not None:
                 self.start()
             assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
@@ -2793,10 +2836,12 @@ class ServerContext:
         vis_count = int(getattr(self._tls_vis, "count", 0) or 0)
         vis_hashes = tuple(getattr(self._tls_vis, "hashes", ()) or ())
         chat_key_ov = getattr(self._tls_vis, "chat_key", None)
+        prio_ov = bool(getattr(self._tls_vis, "is_user_prompt", False))
         self._tls_vis.path = None
         self._tls_vis.count = 0
         self._tls_vis.hashes = ()
         self._tls_vis.chat_key = None
+        self._tls_vis.is_user_prompt = False
         if think_budget is None and not use_loop_guard and not use_answer_reserve:
             def _wrap_vis(gen, vp):
                 try:
@@ -2812,6 +2857,7 @@ class ServerContext:
                 mode=mode, temperature=temperature, top_p=top_p, top_k=top_k, seed=seed,
                 vis_embs_path=vis_path, vis_embs_count=vis_count, vis_hashes=vis_hashes,
                 chat_key_override=chat_key_ov,
+                priority_override=prio_ov,
                 **pen_kw,
             )
             return _wrap_vis(g, vis_path) if vis_path else g
@@ -2820,6 +2866,7 @@ class ServerContext:
             pen_kw=pen_kw, loop_guard=use_loop_guard, answer_reserve=use_answer_reserve,
             vis_embs_path=vis_path, vis_embs_count=vis_count, vis_hashes=vis_hashes,
             chat_key_override=chat_key_ov,
+            priority_override=prio_ov,
         )
 
     def _stream_reply_budgeted(
@@ -2839,6 +2886,7 @@ class ServerContext:
         vis_embs_count: int = 0,
         vis_hashes: Tuple[str, ...] = (),
         chat_key_override: Any = None,
+        priority_override: bool = False,
     ) -> Iterable[Tuple[str, Any]]:
         """
         Generate at most `budget` tokens first (or watch for repeating loops inside `<think>` when
@@ -2876,7 +2924,7 @@ class ServerContext:
         extra_pen = pen_kw or {}
         turn_lock = getattr(self.worker, "lock", None)
         turn_cm = (
-            turn_lock.turn(chat_key_override if chat_key_override is not None else _chat_prefix_key(prompt_ids))
+            turn_lock.turn(chat_key_override if chat_key_override is not None else _chat_prefix_key(prompt_ids), priority=bool(priority_override))
             if (turn_lock is not None and hasattr(turn_lock, "turn"))
             else (turn_lock if turn_lock is not None else contextlib.nullcontext())
         )
@@ -2984,6 +3032,7 @@ class ServerContext:
         self._tls_vis.count = 0
         self._tls_vis.hashes = ()
         self._tls_vis.chat_key = _message_chat_key(messages, body)
+        self._tls_vis.is_user_prompt = _is_priority_user_prompt(messages)
         if self.vision_enabled and self.mmproj_path and self.vision_bin:
             messages, _vp, _vc, _vh = encode_images_on_demand_cpu(
                 self.mmproj_path, self.vision_bin, messages,

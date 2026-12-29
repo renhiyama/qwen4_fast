@@ -4040,6 +4040,12 @@ struct Qwen4IQEngine {
         std::vector<int> vis_chunk_map;
         int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
         std::future<std::string> next_ple;
+        const double _pf_prog_t0 = now_sec();
+        if (N - start_pos > 0) {
+            fprintf(stderr, "[pf-prog] done=0 total=%d reused=%d prompt=%d tps=0.0\n",
+                    N - start_pos, start_pos, N);
+            fflush(stderr);
+        }
         for (int p = start_pos; p < N; p += pf_chunk) {
 #if defined(SIGUSR1)
             if (q4_cancel_pending()) {
@@ -4127,6 +4133,14 @@ struct Qwen4IQEngine {
                 dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
             }
             cur_pos = p + B;
+            {
+                const double _dt = now_sec() - _pf_prog_t0;
+                const int _done = cur_pos - start_pos;
+                const double _tps = (_dt > 0.001) ? ((double)_done / _dt) : 0.0;
+                fprintf(stderr, "[pf-prog] done=%d total=%d reused=%d prompt=%d tps=%.1f\n",
+                        _done, N - start_pos, start_pos, N, _tps);
+                fflush(stderr);
+            }
             if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
                 prefix_cache.save_checkpoint(
                     cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,

@@ -2295,6 +2295,13 @@ class EngineWorker:
                 vres = self.proc.stdout.readline().strip()
                 if vres != "OK":
                     raise RuntimeError(f"VIS_EMBS failed: {vres!r}")
+            _ph_t0 = time.monotonic()
+            _ph_dec_t0 = 0.0
+            _ph_dec_tok = 0
+            _ph_last_log = 0.0
+            _ph_prompt = len(prompt_ids)
+            sys.stderr.write(f"[phase] prefill prompt={_ph_prompt}\n")
+            sys.stderr.flush()
             _send(req_line)
             if cur_arr is not None and self.delta_prompt_supported:
                 self._last_prompt_arr = cur_arr
@@ -2319,6 +2326,18 @@ class EngineWorker:
                         continue
                     if s.startswith("T "):
                         ids = [int(x) for x in s[2:].split(",") if x]
+                        _now_ph = time.monotonic()
+                        if _ph_dec_t0 == 0.0:
+                            _ph_dec_t0 = _now_ph
+                            _ph_last_log = _now_ph
+                            sys.stderr.write(f"[phase] decode prompt={_ph_prompt} prefill_s={_now_ph - _ph_t0:.2f}\n")
+                            sys.stderr.flush()
+                        _ph_dec_tok += len(ids)
+                        if _now_ph - _ph_last_log >= 1.0:
+                            _dt_d = max(0.05, _now_ph - _ph_dec_t0)
+                            sys.stderr.write(f"[phase] gen prompt={_ph_prompt} tok={_ph_dec_tok} tps={_ph_dec_tok / _dt_d:.1f}\n")
+                            sys.stderr.flush()
+                            _ph_last_log = _now_ph
                         if not saw_tc and self.tc_start_id is not None and self.tc_start_id in ids:
                             saw_tc = True
                             self.lock.set_followup(True)

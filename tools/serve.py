@@ -1506,6 +1506,26 @@ def _extract_tool_signatures(tool_calls: Any) -> Tuple[Tuple[str, ...], bool]:
     return tuple(sorted(set(sigs))), all_bg
 
 
+class _ClientDisconnected(Exception):
+    """Raised when a queued HTTP client disconnects before acquiring the engine."""
+
+
+def _is_sock_disconnected(sock: Any) -> bool:
+    """Non-blocking EOF/reset check via select + MSG_PEEK. Safe on any socket-like object."""
+    if sock is None:
+        return False
+    try:
+        r, _, _ = select.select([sock], [], [], 0.0)
+        if not r:
+            return False
+        data = sock.recv(1, socket.MSG_PEEK)
+        return len(data) == 0
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+
+
 def _is_priority_user_prompt(messages: Any) -> bool:
     """Return True when the latest message is a direct user prompt (not a tool result)."""
     if not messages or not isinstance(messages, list):
@@ -1763,7 +1783,7 @@ class _FIFOTurnLock:
                 self._owner_followup = bool(expect_followup)
 
     @contextlib.contextmanager
-    def turn(self, chat_key: Any = None, priority: bool = False) -> Iterable["_FIFOTurnLock"]:
+    def turn(self, chat_key: Any = None, priority: bool = False, is_cancelled: Any = None) -> Iterable["_FIFOTurnLock"]:
         tid = threading.get_ident()
         wait_t0: Optional[float] = None
         logged_wait = False
@@ -1806,6 +1826,16 @@ class _FIFOTurnLock:
                     self._waiters.append(entry)
                 try:
                     while True:
+                        if is_cancelled is not None and is_cancelled():
+                            try:
+                                self._waiters.remove(entry)
+                            except ValueError:
+                                pass
+                            self._cond.notify_all()
+                            waited = time.monotonic() - arrival_ts
+                            sys.stderr.write(f"[queue] dropped dead client after {waited:.2f}s wait\n")
+                            sys.stderr.flush()
+                            raise _ClientDisconnected()
                         now = time.monotonic()
                         is_other = (
                             self._sticky_s > 0.0
@@ -1894,7 +1924,7 @@ class _FIFOTurnLock:
                             )
                             sys.stderr.flush()
                             logged_wait = True
-                        self._cond.wait()
+                        self._cond.wait(timeout=0.5 if is_cancelled is not None else None)
                 except BaseException:
                     try:
                         self._waiters.remove(entry)
@@ -1902,6 +1932,20 @@ class _FIFOTurnLock:
                         pass
                     self._cond.notify_all()
                     raise
+        if not reentrant and is_cancelled is not None and is_cancelled():
+            with self._cond:
+                if self._owner == tid:
+                    self._owner = None
+                    self._owner_key = None
+                    self._owner_followup = False
+                    self._owner_sigs = ()
+                    self._owner_all_bg = False
+                    self._depth = 0
+                    self._cond.notify_all()
+            waited = time.monotonic() - arrival_ts
+            sys.stderr.write(f"[queue] dropped dead client on acquire after {waited:.2f}s wait\n")
+            sys.stderr.flush()
+            raise _ClientDisconnected()
         if wait_t0 is not None and not reentrant:
             dt = time.monotonic() - wait_t0
             sys.stderr.write(f"[queue] acquired engine turn after {dt:.2f}s\n")
@@ -2160,6 +2204,7 @@ class EngineWorker:
         vis_hashes: Tuple[str, ...] = (),
         chat_key_override: Any = None,
         priority_override: bool = False,
+        client_sock: Any = None,
     ) -> Iterable[Tuple[str, Any]]:
         """
         Yield ('tokens', [id, ...]) as each speculative verify step completes,
@@ -2171,7 +2216,12 @@ class EngineWorker:
 
         chat_key = chat_key_override if chat_key_override is not None else _chat_prefix_key(prompt_ids)
         saw_tc = False
-        with self.lock.turn(chat_key, priority=bool(priority_override)):
+        if client_sock is not None and _is_sock_disconnected(client_sock):
+            sys.stderr.write("[queue] dropped dead client before queue\n")
+            sys.stderr.flush()
+            return
+        _is_dead = (lambda: _is_sock_disconnected(client_sock)) if client_sock is not None else None
+        with self.lock.turn(chat_key, priority=bool(priority_override), is_cancelled=_is_dead):
             if self.proc is None or self.proc.poll() is not None:
                 self.start()
             assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
@@ -2837,6 +2887,8 @@ class ServerContext:
         vis_hashes = tuple(getattr(self._tls_vis, "hashes", ()) or ())
         chat_key_ov = getattr(self._tls_vis, "chat_key", None)
         prio_ov = bool(getattr(self._tls_vis, "is_user_prompt", False))
+        sock_ov = getattr(self._tls_vis, "client_sock", None)
+        self._tls_vis.client_sock = None
         self._tls_vis.path = None
         self._tls_vis.count = 0
         self._tls_vis.hashes = ()
@@ -2858,6 +2910,7 @@ class ServerContext:
                 vis_embs_path=vis_path, vis_embs_count=vis_count, vis_hashes=vis_hashes,
                 chat_key_override=chat_key_ov,
                 priority_override=prio_ov,
+                client_sock=sock_ov,
                 **pen_kw,
             )
             return _wrap_vis(g, vis_path) if vis_path else g
@@ -2867,6 +2920,7 @@ class ServerContext:
             vis_embs_path=vis_path, vis_embs_count=vis_count, vis_hashes=vis_hashes,
             chat_key_override=chat_key_ov,
             priority_override=prio_ov,
+            client_sock=sock_ov,
         )
 
     def _stream_reply_budgeted(
@@ -2887,6 +2941,7 @@ class ServerContext:
         vis_hashes: Tuple[str, ...] = (),
         chat_key_override: Any = None,
         priority_override: bool = False,
+        client_sock: Any = None,
     ) -> Iterable[Tuple[str, Any]]:
         """
         Generate at most `budget` tokens first (or watch for repeating loops inside `<think>` when
@@ -2924,7 +2979,7 @@ class ServerContext:
         extra_pen = pen_kw or {}
         turn_lock = getattr(self.worker, "lock", None)
         turn_cm = (
-            turn_lock.turn(chat_key_override if chat_key_override is not None else _chat_prefix_key(prompt_ids), priority=bool(priority_override))
+            turn_lock.turn(chat_key_override if chat_key_override is not None else _chat_prefix_key(prompt_ids), priority=bool(priority_override), is_cancelled=((lambda: _is_sock_disconnected(client_sock)) if client_sock is not None else None))
             if (turn_lock is not None and hasattr(turn_lock, "turn"))
             else (turn_lock if turn_lock is not None else contextlib.nullcontext())
         )
@@ -3462,6 +3517,10 @@ def make_handler(ctx: ServerContext):
         def setup(self) -> None:
             super().setup()
             self._stream_write_timeout_armed = False
+            try:
+                ctx._tls_vis.client_sock = self.connection
+            except Exception:
+                pass
             try:
                 # Idle keep-alive connections must not pin a thread forever either.
                 self.connection.settimeout(CLIENT_IDLE_READ_TIMEOUT_S)
@@ -4248,6 +4307,8 @@ def make_handler(ctx: ServerContext):
                     f"prefill={stats.get('prefill_tps', 0):.0f} tok/s decode={stats.get('decode_tps', 0):.1f} tok/s "
                     f"accept={stats.get('avg_accept', 1.0):.2f}x finish={stop_reason}\n"
                 )
+            except _ClientDisconnected:
+                pass
             except Exception as e:
                 sys.stderr.write(f"[error] anthropic stream failed: {e}\n")
                 if alive:
@@ -4559,6 +4620,8 @@ def make_handler(ctx: ServerContext):
                     f"prefill={stats.get('prefill_tps', 0):.0f} tok/s decode={stats.get('decode_tps', 0):.1f} tok/s "
                     f"accept={stats.get('avg_accept', 1.0):.2f}x finish={finish_reason}\n"
                 )
+            except _ClientDisconnected:
+                pass
             except Exception as e:
                 sys.stderr.write(f"[error] responses stream failed: {e}\n")
                 if alive:
@@ -4828,6 +4891,8 @@ def make_handler(ctx: ServerContext):
                     f"prefill={stats.get('prefill_tps', 0):.0f} tok/s decode={stats.get('decode_tps', 0):.1f} tok/s "
                     f"accept={stats.get('avg_accept', 1.0):.2f}x finish={finish_reason}\n"
                 )
+            except _ClientDisconnected:
+                pass
             except Exception as e:
                 sys.stderr.write(f"[error] stream failed: {e}\n")
                 if client_alive:

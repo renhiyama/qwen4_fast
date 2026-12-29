@@ -4040,6 +4040,32 @@ struct Qwen4IQEngine {
         std::vector<int> vis_chunk_map;
         int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
         std::future<std::string> next_ple;
+        if (start_pos == 0 && ids.size() > 16384) {
+            size_t bv_lcp = 0; int bv_pos = 0, bv_vm = -1, bv_cv = 0;
+            for (const auto& sl : prefix_cache.slots) {
+                if (sl.pos <= 0) continue;
+                size_t l = ContextPool::lcp_len(sl.prefix_ids, ids);
+                if (l >= bv_lcp) {
+                    bv_lcp = l; bv_pos = sl.pos; bv_cv = (int)sl.vis_hashes.size();
+                    bv_vm = pc_vis_hashes_match(ids, (size_t)sl.pos, sl.vis_hashes, vis_hp) ? 1 : 0;
+                }
+            }
+            size_t bp_lcp = 0; int bp_pos = 0, bp_vm = -1, bp_cv = 0;
+            for (const auto& en : context_pool.entries) {
+                if (en.resume_pos <= 0) continue;
+                size_t l = ContextPool::lcp_len(en.tokens, ids);
+                if (l >= bp_lcp) {
+                    bp_lcp = l; bp_pos = en.resume_pos; bp_cv = (int)en.vis_hashes.size();
+                    bp_vm = pc_vis_hashes_match(ids, (size_t)en.resume_pos, en.vis_hashes, vis_hp) ? 1 : 0;
+                }
+            }
+            fprintf(stderr,
+                    "[prefix-miss] prompt=%zu vis_in=%zu vram_lcp=%zu/%d(vm=%d,cv=%d) pool_lcp=%zu/%d(vm=%d,cv=%d)\n",
+                    ids.size(), vis_hp ? vis_hp->size() : 0,
+                    bv_lcp, bv_pos, bv_vm, bv_cv,
+                    bp_lcp, bp_pos, bp_vm, bp_cv);
+            fflush(stderr);
+        }
         const double _pf_prog_t0 = now_sec();
         if (N - start_pos > 0) {
             fprintf(stderr, "[pf-prog] done=0 total=%d reused=%d prompt=%d tps=0.0\n",

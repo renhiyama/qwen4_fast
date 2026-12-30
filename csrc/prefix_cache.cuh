@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
@@ -502,8 +503,8 @@ struct ContextPool {
     uint64_t swap_saved_tokens = 0;
     size_t budget_bytes = 0;              // host-RAM cap for RAM snapshots
     std::string disk_dir;                 // root dir for disk-backed chat dirs (empty = disabled)
-    int max_disk_entries = 10;
-    size_t max_disk_bytes = 16ULL << 30;  // total on-disk cap (16 GiB)
+    int max_disk_entries = 48;
+    size_t max_disk_bytes = 64ULL << 30;  // total on-disk cap (64 GiB)
     uint64_t compat_hash = 0;             // model/config compatibility fingerprint
     bool persist_disk = true;             // keep ctxdir_* across crash/restart
 
@@ -992,17 +993,27 @@ struct ContextPool {
         trim_heap();
     }
 
+    // Weighted-LRU retention score: bigger contexts cost more to re-prefill, so they
+    // survive longer (~pos^0.6), but age grows in the denominator so stale big chats
+    // still evict cleanly and never pin cache forever.
+    double eviction_score(const Entry& e) const {
+        const double pos = (double)std::max(e.resume_pos, 1024);
+        const double age = (clock_tick > e.stamp) ? (double)(clock_tick - e.stamp) : 0.0;
+        return std::pow(pos, 0.6) / (age + 4.0);
+    }
+
     void cleanup_disk() {
         while (disk_count() > max_disk_entries ||
                (max_disk_bytes > 0 && disk_count() > 1 && total_disk_bytes() > max_disk_bytes)) {
-            int oldest = -1;
-            uint64_t min_stamp = UINT64_MAX;
+            int victim = -1;
+            double min_score = 1e300;
             for (int i = 0; i < (int)entries.size(); ++i) {
                 if (!entries[i].on_disk || entries[i].resume_pos <= 0) continue;
-                if (entries[i].stamp < min_stamp) { min_stamp = entries[i].stamp; oldest = i; }
+                double sc = eviction_score(entries[i]);
+                if (sc < min_score) { min_score = sc; victim = i; }
             }
-            if (oldest < 0) break;
-            clear_entry(entries[oldest]);
+            if (victim < 0) break;
+            clear_entry(entries[victim]);
         }
     }
 
@@ -1012,10 +1023,11 @@ struct ContextPool {
             if (!disk_dir.empty() && spill_lru_to_disk(num_qsa, layer_bytes_fn, keep_idx)) continue;
             if (keep_idx >= 0 && !disk_dir.empty() && spill_lru_to_disk(num_qsa, layer_bytes_fn, -1)) continue;
             int victim = -1;
-            uint64_t min_stamp = UINT64_MAX;
+            double min_score = 1e300;
             for (int i = 0; i < (int)entries.size(); ++i) {
                 if (i == keep_idx || entries[i].resume_pos <= 0) continue;
-                if (entries[i].stamp < min_stamp) { min_stamp = entries[i].stamp; victim = i; }
+                double sc = eviction_score(entries[i]);
+                if (sc < min_score) { min_score = sc; victim = i; }
             }
             if (victim < 0 && keep_idx >= 0 && entries[keep_idx].resume_pos > 0) victim = keep_idx;
             if (victim < 0) break;
